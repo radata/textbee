@@ -24,7 +24,7 @@ export class CreateWebhookDto {
     type: String,
     required: true,
     description:
-      'Shared secret, at least 20 characters. textbee signs every delivery with it and sends the signature in the X-Signature header, so your endpoint can verify the request really came from textbee.',
+      'Shared secret, at least 20 characters. textbee signs every delivery with it so your endpoint can verify the request came from textbee. `X-Textbee-Signature` carries `t=<timestamp>,v1=<signature>`, where the signature is the hex HMAC-SHA256 of `<timestamp>.<raw body>`. Verify v1, then reject the request if the signed t is more than 300 seconds from your current time. `X-Textbee-Timestamp` repeats t in unix seconds. `X-Signature` (hex HMAC-SHA256 of the raw body) is still sent for older receivers.',
   })
   signingSecret?: string
 
@@ -36,6 +36,16 @@ export class CreateWebhookDto {
     example: [WebhookEvent.MESSAGE_RECEIVED],
   })
   events: WebhookEvent[]
+
+  @ApiProperty({
+    type: [String],
+    required: false,
+    maxItems: 50,
+    description:
+      'Ids of the devices whose messages this webhook receives. Empty or omitted means every device.',
+    example: ['664a9b8cd0e1f2a3b4c5d6e8', '664a9b8cd0e1f2a3b4c5d6e9'],
+  })
+  deviceIds?: string[]
 }
 
 export class UpdateWebhookDto {
@@ -79,6 +89,16 @@ export class UpdateWebhookDto {
     example: [WebhookEvent.MESSAGE_RECEIVED, WebhookEvent.MESSAGE_DELIVERED],
   })
   events: WebhookEvent[]
+
+  @ApiProperty({
+    type: [String],
+    required: false,
+    maxItems: 50,
+    description:
+      'Ids of the devices whose messages this webhook receives. Replaces the current list. Empty means every device. Omit it to keep the current list.',
+    example: ['664a9b8cd0e1f2a3b4c5d6e8', '664a9b8cd0e1f2a3b4c5d6e9'],
+  })
+  deviceIds?: string[] | null
 }
 
 export class WebhookNoteDTO {
@@ -120,6 +140,14 @@ export class WebhookSubscriptionDTO {
     description: 'Events this subscription receives.',
   })
   events: string[]
+
+  @ApiProperty({
+    type: [String],
+    required: false,
+    description:
+      'Ids of the devices this subscription is limited to. Empty or absent when events from every device are delivered.',
+  })
+  deviceIds?: string[]
 
   @ApiProperty({ type: String, description: 'URL events are POSTed to.' })
   deliveryUrl: string
@@ -169,6 +197,14 @@ export class WebhookSubscriptionDTO {
     description: 'Notes textbee added, such as an auto-pause reason.',
   })
   notes?: WebhookNoteDTO[]
+
+  @ApiProperty({
+    type: Number,
+    example: 2,
+    description:
+      'Signature scheme of deliveries. 2 means each delivery carries `X-Textbee-Timestamp` and `X-Textbee-Signature` (`t=<timestamp>,v1=<signature>`) as well as `X-Signature`.',
+  })
+  signatureVersion: number
 
   @ApiProperty({ type: Date, description: 'When the subscription was created.' })
   createdAt: Date

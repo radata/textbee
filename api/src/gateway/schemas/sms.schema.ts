@@ -1,11 +1,24 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose'
-import { Document, SchemaTypes, Types } from 'mongoose'
+import { Document, Schema as MongooseSchema, SchemaTypes, Types } from 'mongoose'
 import { Device } from './device.schema'
 import { SMSBatch } from './sms-batch.schema'
 import { User } from '../../users/schemas/user.schema'
 import { SimUsed } from '../sim-report'
+import { ErrorHistoryEntry } from '../error-history'
 
 export type SMSDocument = SMS & Document
+
+const ErrorHistoryEntrySchema = new MongooseSchema(
+  {
+    code: String,
+    message: String,
+    at: Date,
+    source: String,
+    backfilled: Boolean,
+    deliveryReport: Boolean,
+  },
+  { _id: false },
+)
 
 @Schema({ timestamps: true })
 export class SMS {
@@ -81,6 +94,10 @@ export class SMS {
   @Prop({ type: String, required: false })
   errorMessage: string
 
+  // Every failure the message had, oldest first, kept after it recovers
+  @Prop({ type: [ErrorHistoryEntrySchema], default: undefined })
+  issueHistory?: ErrorHistoryEntry[]
+
   // @Prop({ type: String })
   // failureReason: string
 
@@ -97,6 +114,11 @@ export class SMS {
   // The SIM requested by the caller, not necessarily the one used
   @Prop({ type: Number, required: false })
   simSubscriptionId?: number
+
+  // The SIM slot requested by the caller. The subscription id it was mapped to
+  // for older apps is metadata.simMappedSubscriptionId.
+  @Prop({ type: Number, required: false })
+  simSlotIndex?: number
 
   // The SIM the phone reports it used; absent from builds that do not report it
   @Prop({
@@ -142,3 +164,9 @@ SMSSchema.index({ user: 1, createdAt: -1, _id: -1 })
 // Serves the per-device recovery poll and its count on every heartbeat.
 // Build on Atlas before deploying.
 SMSSchema.index({ device: 1, status: 1, requestedAt: -1 })
+// Serves the sweep for messages no phone collected. Only rows that carry a
+// claim time are in it. Build on Atlas before deploying.
+SMSSchema.index(
+  { status: 1, 'metadata.claimableAt': 1 },
+  { partialFilterExpression: { 'metadata.claimableAt': { $exists: true } } },
+)

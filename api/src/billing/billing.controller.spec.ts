@@ -112,6 +112,14 @@ describe('BillingController - handlePolarWebhook', () => {
     expect(mockBillingService.recordChurnCause).not.toHaveBeenCalled()
   })
 
+  it('forwards the discount of the subscription, null when it has none', async () => {
+    await handle(makePayload('subscription.updated', { discount_id: 'disc_test_1' }))
+    await handle(makePayload('subscription.updated', { discount_id: null }))
+
+    expect(mockBillingService.switchPlan.mock.calls[0][0].discountId).toBe('disc_test_1')
+    expect(mockBillingService.switchPlan.mock.calls[1][0].discountId).toBeNull()
+  })
+
   it('prefers the start time and forwards the end and modification times', async () => {
     await handle(
       makePayload('subscription.updated', {
@@ -322,6 +330,28 @@ describe('BillingController - handlePolarWebhook', () => {
 
     expect(mockBillingService.switchPlan).toHaveBeenCalledWith(
       expect.objectContaining({ polarSubscriptionId: 'sub_123', cancelAtPeriodEnd: false }),
+    )
+  })
+})
+
+describe('BillingController - yearlySwitch', () => {
+  it('redirects to where the service says, uncached', async () => {
+    const yearlySwitchRedirect = jest
+      .fn()
+      .mockResolvedValue('https://app.textbee.dev/checkout/pro?billingInterval=yearly')
+    const controller = new BillingController({ yearlySwitchRedirect } as any, {} as any)
+    const res = { set: jest.fn(), redirect: jest.fn() }
+
+    await controller.yearlySwitch('tok', res as any)
+
+    expect(yearlySwitchRedirect).toHaveBeenCalledWith('tok')
+    expect(res.set).toHaveBeenCalledWith({
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+    })
+    expect(res.redirect).toHaveBeenCalledWith(
+      302,
+      'https://app.textbee.dev/checkout/pro?billingInterval=yearly',
     )
   })
 })
