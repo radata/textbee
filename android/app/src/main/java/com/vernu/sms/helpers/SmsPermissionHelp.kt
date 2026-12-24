@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import com.vernu.sms.AppConstants
 
@@ -52,6 +53,21 @@ object SmsPermissionHelp {
         if (!start(context, details)) start(context, Intent(Settings.ACTION_SETTINGS))
     }
 
+    fun openBatterySettings(context: Context) {
+        // Some phones have no such screen
+        if (!start(context, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) openAppSettings(context)
+    }
+
+    /** The battery screen of the phone maker, where the steps of [DeviceHealthRows.oemTips] start. */
+    fun openBrandBattery(context: Context) {
+        val samsung = Intent("com.samsung.android.sm.ACTION_BATTERY").setPackage("com.samsung.android.lool")
+        if (Build.MANUFACTURER.equals("samsung", ignoreCase = true) && start(context, samsung)) return
+        if (start(context, Intent(Intent.ACTION_POWER_USAGE_SUMMARY))) return
+        if (start(context, Intent(Settings.ACTION_SETTINGS))) {
+            Toast.makeText(context, "Open Battery in the settings", Toast.LENGTH_LONG).show()
+        }
+    }
+
     fun openGuide(context: Context) {
         val url = ChannelLinks.smsPermissionGuide ?: return
         start(context, Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -66,6 +82,7 @@ object SmsPermissionHelp {
                 val apiKey = SharedPreferenceHelper.getSharedPreferenceString(app, AppConstants.SHARED_PREFS_API_KEY_KEY, "") ?: ""
                 if (apiKey.isNotEmpty() && HeartbeatHelper.isDeviceEligibleForHeartbeat(app)) {
                     HeartbeatHelper.sendHeartbeat(app, deviceId, apiKey)
+                    HeartbeatManager.scheduleIfNetworkChanged(app)
                 }
             } catch (e: Throwable) {
                 Log.e("SmsPermissionHelp", "Heartbeat after permission grant failed", e)

@@ -11,6 +11,18 @@ export const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_BASE_URL || HOSTED_API_BASE_URL
 ).replace(/\/+$/, '')
 
+// The API reference page lives at the root of the API app: the base URL
+// without its /api/v1 suffix, so a path prefix stays.
+export const apiReferenceUrl = (baseUrl: string = API_BASE_URL): string => {
+  try {
+    const url = new URL(baseUrl)
+    const path = url.pathname.replace(/\/+$/, '').replace(/\/api\/v1$/, '')
+    return `${url.origin}${path}/`
+  } catch {
+    return 'https://api.textbee.dev/'
+  }
+}
+
 // The SDKs default to the hosted API, so only self-hosted setups need the URL.
 const IS_SELF_HOSTED = API_BASE_URL !== HOSTED_API_BASE_URL
 
@@ -558,4 +570,50 @@ textbee.get_messages(sms_batch_id='YOUR_BATCH_ID', status='failed')`,
 }`,
     },
   ]
+}
+
+export type QuickStartId = 'curl' | 'sdk' | 'python-sdk'
+
+export const QUICK_START_LANGUAGES: {
+  id: QuickStartId
+  label: string
+  highlight: string
+}[] = [
+  { id: 'curl', label: 'cURL', highlight: 'bash' },
+  { id: 'sdk', label: 'JavaScript', highlight: 'javascript' },
+  { id: 'python-sdk', label: 'Python', highlight: 'python' },
+]
+
+// First send for a key that was just created. The key is inline, so the
+// sample runs as pasted. No device id: the API picks the default device.
+export function buildQuickStart(apiKey: string): Record<QuickStartId, string> {
+  return {
+    curl: `curl -X POST "${API_BASE_URL}/gateway/send-sms" \\
+  -H "x-api-key: ${apiKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "recipients": ["+15555550100"],
+    "message": "Hello from textbee"
+  }'`,
+    sdk: `import { Textbee } from '@textbee/sdk'
+
+const textbee = new Textbee({
+  apiKey: '${apiKey}',${IS_SELF_HOSTED ? `\n  baseUrl: '${API_BASE_URL}',` : ''}
+})
+
+await textbee.sendSms({
+  recipients: ['+15555550100'],
+  message: 'Hello from textbee',
+})`,
+    'python-sdk': `from textbee import Textbee
+
+textbee = Textbee(
+    api_key='${apiKey}',${IS_SELF_HOSTED ? `\n    base_url='${API_BASE_URL}',` : ''}
+)
+
+textbee.send_sms(
+    recipients=['+15555550100'],
+    message='Hello from textbee',
+)`,
+  }
 }

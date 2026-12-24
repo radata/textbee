@@ -4,6 +4,8 @@ import { DeviceTombstoneSchema } from './gateway/schemas/device-tombstone.schema
 import { SMSSchema } from './gateway/schemas/sms.schema'
 import { SMSBatchSchema } from './gateway/schemas/sms-batch.schema'
 import { IdempotencyKeySchema } from './gateway/schemas/idempotency-key.schema'
+import { ConversationSchema } from './gateway/schemas/conversation.schema'
+import { ConversationRepairSchema } from './gateway/schemas/conversation-repair.schema'
 import { ApiKeySchema } from './auth/schemas/api-key.schema'
 import { ApiKeyTombstoneSchema } from './auth/schemas/api-key-tombstone.schema'
 import { AccessFootprintSchema } from './auth/schemas/access-footprint.schema'
@@ -18,6 +20,7 @@ import { WebhookNotificationSchema } from './webhook/schemas/webhook-notificatio
 import { SupportMessageSchema } from './support/schemas/support-message.schema'
 import { NotificationStateSchema } from './notifications/schemas/notification-state.schema'
 import { DeviceLinkSchema } from './device-links/schemas/device-link.schema'
+import { AppConnectionSchema } from './app-connections/schemas/app-connection.schema'
 
 // Reference fields must compile to real ObjectId paths. A path that silently
 // degrades to Mixed skips query casting, so any filter built from a string id
@@ -28,7 +31,9 @@ const REF_PATHS: Array<[string, Schema, string[]]> = [
   ['SMS', SMSSchema, ['user', 'device', 'smsBatch']],
   ['SMSBatch', SMSBatchSchema, ['user', 'device']],
   ['IdempotencyKey', IdempotencyKeySchema, ['user']],
-  ['ApiKey', ApiKeySchema, ['user', 'linkedDevice', 'deviceLink']],
+  ['Conversation', ConversationSchema, ['user', 'lastMessageId', 'lastDeviceId']],
+  ['ConversationRepair', ConversationRepairSchema, ['user', 'deviceId']],
+  ['ApiKey', ApiKeySchema, ['user', 'linkedDevice', 'deviceLink', 'appConnection']],
   ['ApiKeyTombstone', ApiKeyTombstoneSchema, ['apiKeyId', 'userId']],
   ['AccessFootprint', AccessFootprintSchema, ['apiKey', 'user']],
   ['PasswordReset', PasswordResetSchema, ['user']],
@@ -42,6 +47,7 @@ const REF_PATHS: Array<[string, Schema, string[]]> = [
   ['SupportMessage', SupportMessageSchema, ['user']],
   ['NotificationState', NotificationStateSchema, ['user', 'notification']],
   ['DeviceLink', DeviceLinkSchema, ['user', 'deniedBy', 'requestDeviceId', 'chosenDeviceId', 'apiKeyId', 'deviceId']],
+  ['AppConnection', AppConnectionSchema, ['user', 'apiKey']],
 ]
 
 describe('schema reference paths', () => {

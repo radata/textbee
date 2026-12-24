@@ -8,7 +8,7 @@ enum class HealthStatus { GREEN, AMBER, RED }
 
 enum class HealthAction {
     NONE, GRANT_SMS, GRANT_PHONE_STATE, GRANT_NOTIFICATIONS, OPEN_BATTERY_SETTINGS, TOGGLE_STICKY,
-    OPEN_APP_SETTINGS, SEND_HEARTBEAT, ADD_API_KEY
+    OPEN_APP_SETTINGS, OPEN_BRAND_BATTERY, SEND_HEARTBEAT, ADD_API_KEY
 }
 
 enum class AppPermission { SEND_SMS, RECEIVE_SMS, PHONE_STATE, NOTIFICATIONS }
@@ -58,7 +58,28 @@ data class HealthInputs(
     val apiKeyRejectedAtMs: Long = 0L,
     // False in builds without the sticky notification service
     val stickyAvailable: Boolean = true,
+    val stickyRunning: Boolean = true,
+    val delivery: Delivery = Delivery.PUSH,
+    // The last token request gave none
+    val noPush: Boolean = false,
+    // The server said that another install of the app owns this device
+    val otherInstall: Boolean = false,
+    // Off for a while when the server refused a claim
+    val pullEnabled: Boolean = true,
+    // 0 when the server wants no fast claims
+    val pollIntervalSeconds: Int = 0,
     val timeText: (Long) -> String = DeviceHealthRows::timeText,
+)
+
+// The home screen banner of a phone that gets its messages late or not at all
+data class DeliveryBanner(
+    val title: String,
+    val lines: List<String>,
+    // NONE with a label opens Device health
+    val action: HealthAction,
+    val actionLabel: String?,
+    // False: nothing goes out from this phone, so the banner stays
+    val closable: Boolean,
 )
 
 // The checks behind the Device health screen. Pure, so each row is testable.
@@ -71,6 +92,7 @@ object DeviceHealthRows {
         val s = i.snapshot
 
         rows += apiKeyRow(i.apiKeyRejectedAtMs, i.timeText)
+        rows += deliveryRow(i)
         rows += permissionItems(s, i.receiveSmsEnabled).map { permissionRow(it, i.sdkInt) }
 
         rows += when (i.ignoringBatteryOptimizations) {
@@ -106,11 +128,174 @@ object DeviceHealthRows {
         rows += sendDelayRow(i.sendDelaySeconds)
         rows += heartbeatRow(i.lastHeartbeatMs, i.nowMs, i.gatewayEnabled, i.periodMinutes)
 
-        oemTips(i.manufacturer)?.let { (brand, tips) ->
-            rows += HealthRow("oem", "Tips for $brand phones", tips, HealthStatus.GREEN,
-                HealthAction.OPEN_APP_SETTINGS, "Open app settings", countsAsIssue = false)
+        openTips(i)?.let { (brand, tips) ->
+            // The Xiaomi steps start on the app info screen, all others on the battery screen
+            val onAppInfo = brand == "Xiaomi"
+            val row = HealthRow("oem", "Tips for $brand phones", tips, HealthStatus.GREEN,
+                if (onAppInfo) HealthAction.OPEN_APP_SETTINGS else HealthAction.OPEN_BRAND_BATTERY,
+                if (onAppInfo) "Open app settings" else "Open battery settings", countsAsIssue = false)
+            // The home screen sends the user here, so without push the tips come right after the delivery row
+            rows.add(if (polls(i)) rows.indexOfFirst { it.id == "delivery" } + 1 else rows.size, row)
         }
         return rows
+    }
+
+    // How messages to send reach this phone
+    fun deliveryRow(i: HealthInputs): HealthRow {
+        fun row(detail: String) = HealthRow("delivery", "Message delivery", detail, HealthStatus.AMBER, countsAsIssue = false)
+        fun row(why: Why, status: HealthStatus, counts: Boolean = false) = HealthRow("delivery", "Message delivery",
+            why.lines.joinToString("\n\n"), status, why.action, why.label, counts)
+        return when {
+            cannotSend(i) -> row(stuck(i), HealthStatus.RED, counts = true)
+            !i.gatewayEnabled -> row("Gateway is off")
+            hasPush(i) -> HealthRow("delivery", "Message delivery", "Push", HealthStatus.GREEN)
+            // The connection row already counts as the issue, and below the switch and battery rows do
+            i.apiKeyRejectedAtMs > 0L -> row("Paused until you reconnect this device.")
+            i.delivery == Delivery.PUSH -> row(PUSH_SILENT_TEXT)
+            i.delivery == Delivery.UNKNOWN || !i.pullEnabled ->
+                row("textbee has not checked yet how this phone can get messages. This updates in a few minutes.")
+            // Green once nothing is left to set up
+            else -> late(i).let { row(it, if (it.action == HealthAction.NONE) HealthStatus.GREEN else HealthStatus.AMBER, serviceStopped(i)) }
+        }
+    }
+
+    // Why messages are late or do not come, and the one step that helps most
+    private data class Why(val lines: List<String>, val action: HealthAction = HealthAction.NONE, val label: String? = null)
+
+    private fun late(i: HealthInputs): Why {
+        // No interval is how the server slows phones down
+        val canBeFast = i.stickyAvailable && i.pollIntervalSeconds > 0
+        val fast = "about every ${intervalText(i.pollIntervalSeconds)}"
+        val how = "textbee checks for new messages about every ${checkEvery(i)}."
+        return when {
+            serviceStopped(i) -> Why(listOf(how, "The textbee notification is not running, so checks can take longer. Turn it on again."),
+                HealthAction.TOGGLE_STICKY, "Turn on")
+            canBeFast && !i.snapshot.stickyNotificationEnabled ->
+                Why(listOf(how, "Turn on the sticky notification to check $fast."), HealthAction.TOGGLE_STICKY, "Turn on")
+            i.ignoringBatteryOptimizations == false ->
+                Why(listOf("$how Android can pause these checks while the phone sleeps.",
+                    "Set battery usage to Unrestricted, so messages go out on time."),
+                    HealthAction.OPEN_BATTERY_SETTINGS, "Open battery settings")
+            else -> Why(listOf(how))
+        }
+    }
+
+    private fun checkEvery(i: HealthInputs): String =
+        if (i.stickyAvailable && i.pollIntervalSeconds > 0 && i.snapshot.stickyNotificationEnabled) intervalText(i.pollIntervalSeconds)
+        else everyText(i.periodMinutes)
+
+    // The server sends nothing to this phone
+    private fun stuck(i: HealthInputs): Why =
+        if (i.otherInstall) Why(listOf(cannotSendText(i)), HealthAction.ADD_API_KEY, "Reconnect")
+        else Why(listOf(cannotSendText(i)))
+
+    private fun serviceStopped(i: HealthInputs): Boolean =
+        i.stickyAvailable && i.pollIntervalSeconds > 0 && i.snapshot.stickyNotificationEnabled && !i.stickyRunning
+
+    /**
+     * The home screen banner, or null when there is nothing the user can do or another banner says it.
+     * [noticeShown]: the server's notice about another install is on the screen.
+     */
+    fun deliveryBanner(i: HealthInputs, closed: Boolean, noticeShown: Boolean = false): DeliveryBanner? = when {
+        !i.gatewayEnabled || i.apiKeyRejectedAtMs > 0L || hasPush(i) -> null
+        // A moved install can still get its messages for a while, so only when the server sends none
+        i.otherInstall && (noticeShown || i.delivery != Delivery.NONE) -> null
+        cannotSend(i) -> stuck(i).let {
+            DeliveryBanner(STUCK_TITLE, it.lines.map { line -> line.removePrefix("$STUCK_TITLE. ") }, it.action, it.label, closable = false)
+        }
+        closed || !polls(i) -> null
+        // Opening the app starts the service, so it does not run yet when the home screen first shows
+        else -> when (late(i.copy(stickyRunning = true)).action) {
+            // One line each: Device health has the full text
+            HealthAction.TOGGLE_STICKY -> DeliveryBanner(LATE_TITLE, listOf("Turn on the sticky notification to avoid delays."),
+                HealthAction.NONE, "Open Device health", closable = true)
+            HealthAction.OPEN_BATTERY_SETTINGS -> DeliveryBanner(LATE_TITLE, listOf("Set battery usage to Unrestricted to avoid delays."),
+                HealthAction.OPEN_BATTERY_SETTINGS, "Open battery settings", closable = true)
+            // The app cannot read the setting of the brand, so this shows until the user closes it
+            else -> openTips(i)?.let {
+                DeliveryBanner("One more battery setting", listOf("This phone can still pause textbee."),
+                    HealthAction.NONE, "See the steps", closable = true)
+            }
+        }
+    }
+
+    /** The line under "Gateway enabled". */
+    fun gatewayDetail(i: HealthInputs): String = when {
+        !i.gatewayEnabled -> "This phone is not handling messages."
+        i.apiKeyRejectedAtMs > 0L -> "This phone is disconnected."
+        cannotSend(i) -> "$STUCK_TITLE."
+        polls(i) -> late(i.copy(stickyRunning = true)).let {
+            if (it.action != HealthAction.NONE) "Connected. $LATE_TITLE."
+            else "Connected. Checks about every ${checkEvery(i)}."
+        }
+        hasPush(i) -> "This phone is connected and ready."
+        // Not known yet, or push did not answer
+        else -> "This phone is connected."
+    }
+
+    private fun polls(i: HealthInputs): Boolean =
+        i.delivery == Delivery.POLL && i.pullEnabled && !cannotSend(i)
+
+    private const val LATE_TITLE = "Messages can go out late"
+    private const val STUCK_TITLE = "This phone cannot get messages to send"
+
+    // The note after setup on a phone without push, null on a phone with push
+    fun setupNote(i: HealthInputs): String? {
+        if (hasPush(i)) return null
+        if (cannotSend(i) && i.delivery != Delivery.OLD_SERVER) return cannotSendText(i)
+        if (i.delivery == Delivery.PUSH) return PUSH_SILENT_TEXT
+        // With the gateway off nothing is asked and nothing is sent
+        if (!i.gatewayEnabled && !cannotSend(i)) return NO_PUSH_TEXT
+        val slow = "textbee checks for new messages about every ${everyText(i.periodMinutes)}."
+        val fast = "about every ${intervalText(i.pollIntervalSeconds)}"
+        val text = when {
+            i.delivery == Delivery.OLD_SERVER -> cannotSendText(i)
+            i.delivery == Delivery.UNKNOWN || !i.pullEnabled -> "textbee now asks the server how this phone can get messages to send."
+            !i.stickyAvailable || i.pollIntervalSeconds <= 0 -> slow
+            !i.snapshot.stickyNotificationEnabled -> "$slow Turn on Sticky Notification in Settings to check $fast."
+            i.snapshot.hasPostNotificationsPermission ->
+                "textbee checks for new messages $fast. Keep the textbee notification on."
+            else -> "textbee checks for new messages $fast."
+        }
+        return "$NO_PUSH_TEXT $text"
+    }
+
+    fun asksForBattery(i: HealthInputs): Boolean =
+        i.delivery == Delivery.POLL && !cannotSend(i) && i.ignoringBatteryOptimizations == false
+
+    /** The headline of the last setup screen. */
+    fun setupHeadline(i: HealthInputs, canSendSms: Boolean): String = when {
+        !canSendSms -> "Your phone cannot send SMS yet"
+        cannotSend(i) -> "This phone cannot get messages to send yet"
+        else -> "You're all set!"
+    }
+
+    fun cannotSend(i: HealthInputs): Boolean =
+        i.delivery == Delivery.NONE || i.delivery == Delivery.OLD_SERVER || i.otherInstall
+
+    private fun hasPush(i: HealthInputs): Boolean = i.delivery == Delivery.PUSH && !i.noPush && !i.otherInstall
+
+    fun keySavedText(i: HealthInputs): String? = when {
+        i.delivery == Delivery.PUSH -> null
+        !i.gatewayEnabled -> "API key saved. $NO_PUSH_TEXT"
+        else -> "API key saved. $NO_PUSH_TEXT textbee checks for new messages."
+    }
+
+    private const val NO_PUSH_TEXT = "This phone does not get Google push messages."
+
+    private const val PUSH_SILENT_TEXT = "Google push did not answer. textbee tries again."
+
+    private fun cannotSendText(i: HealthInputs): String = when {
+        i.otherInstall -> "This device is connected in another textbee install. To send from here, connect again."
+        i.delivery == Delivery.OLD_SERVER -> "This server does not support phones without Google push yet."
+        else -> "This phone cannot get messages to send. Contact support."
+    }
+
+    // "minute", "30 seconds", "5 minutes"
+    fun intervalText(seconds: Int): String = when {
+        seconds < 60 -> "$seconds seconds"
+        seconds < 90 -> "minute"
+        else -> everyText((seconds + 30) / 60)
     }
 
     // The one place that decides how each permission shows on the home screen, Device health and the Settings badge
@@ -252,6 +437,11 @@ object DeviceHealthRows {
         }
     }
 
+    // Samsung leaves an app with unrestricted battery usage out of the list that its steps name,
+    // so there is nothing left to do
+    private fun openTips(i: HealthInputs): Pair<String, String>? =
+        oemTips(i.manufacturer)?.takeUnless { (brand, _) -> brand == "Samsung" && i.ignoringBatteryOptimizations == true }
+
     // Steps from the support playbook, one entry per app killer we get tickets about
     fun oemTips(manufacturer: String): Pair<String, String>? {
         val m = manufacturer.lowercase()
@@ -261,7 +451,7 @@ object DeviceHealthRows {
             "huawei" in m || "honor" in m -> "Huawei" to
                 "Settings > Battery > App launch > textbee: turn off automatic management and allow Auto-launch, Secondary launch and Run in background."
             "samsung" in m -> "Samsung" to
-                "Settings > Battery and device care > Battery > Background usage limits: add textbee to Never sleeping apps, and make sure Put unused apps to sleep does not include it."
+                "Tap Background usage limits, then Never sleeping apps, and add textbee."
             "oppo" in m || "realme" in m -> "OPPO" to
                 "Settings > Battery > App battery management > textbee: allow background activity. Also enable Auto-launch under App management."
             "vivo" in m || "iqoo" in m -> "vivo" to

@@ -9,6 +9,10 @@ export interface WebhookData {
   deviceIds?: string[]
   isActive: boolean
   signingSecret: string
+  // Set only for a webhook an AI app added with its connection key
+  createdBy?: { kind: string; name: string } | null
+  // Added by textbee's app for Zapier. Turning it on again does not restart the Zap.
+  isZapier?: boolean
 }
 
 export interface WebhookPayload {

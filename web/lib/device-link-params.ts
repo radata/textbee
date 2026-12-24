@@ -2,10 +2,13 @@
 // No React here: a Server Component and the proxy import this module.
 
 import { Routes } from '@/config/routes'
+import { siteOrigin } from '@/lib/site-url'
 
 const DEVICE_ID = /^[0-9a-f]{24}$/i
 
-const LINK_DEVICE_PATH = Routes.linkDevice
+// The pages a login or sign-up returns to as a fresh page load. Their
+// addresses can hold a code or a request id.
+const SIGN_IN_RETURN_PATHS = [Routes.linkDevice, Routes.connectApp]
 
 /** A device id as the link page passes it on, or undefined for anything else. */
 export function cleanDeviceId(value: unknown): string | undefined {
@@ -13,20 +16,29 @@ export function cleanDeviceId(value: unknown): string | undefined {
 }
 
 // The textbee apps that may open the link page and ask to be sent back
-const RETURN_APPS = new Set(['com.vernu.sms', 'com.vernu.sms.dev'])
+const RETURN_APPS = ['com.vernu.sms', 'com.vernu.sms.dev']
 
-const DEFAULT_SITE_URL = 'https://app.textbee.dev'
+// An Android package name: two or more parts, each starting with a letter
+const ANDROID_PACKAGE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/
+
+/**
+ * The return apps plus the extra packages in a comma separated list.
+ * Entries that are not a valid package name are ignored.
+ */
+export function returnApps(
+  extra = process.env.NEXT_PUBLIC_DEVICE_LINK_EXTRA_APPS
+): Set<string> {
+  const apps = new Set(RETURN_APPS)
+  for (const entry of (extra ?? '').split(',')) {
+    const app = entry.trim()
+    if (app.length <= 255 && ANDROID_PACKAGE.test(app)) apps.add(app)
+  }
+  return apps
+}
 
 // The dashboard of this site: the configured site address, or the public one
 export function dashboardUrl(siteUrl = process.env.NEXT_PUBLIC_SITE_URL): string {
-  let base = DEFAULT_SITE_URL
-  try {
-    const url = new URL(siteUrl ?? '')
-    if (url.protocol === 'https:' || url.protocol === 'http:') base = url.origin
-  } catch {
-    // Not set or not an address: the public site
-  }
-  return `${base}${Routes.dashboard}`
+  return `${siteOrigin(siteUrl)}${Routes.dashboard}`
 }
 
 /**
@@ -36,22 +48,25 @@ export function dashboardUrl(siteUrl = process.env.NEXT_PUBLIC_SITE_URL): string
  * opens the dashboard instead.
  */
 export function appReturnUrl(from: unknown, app: unknown): string | null {
-  if (from !== 'app' || typeof app !== 'string' || !RETURN_APPS.has(app)) return null
+  if (from !== 'app' || typeof app !== 'string' || !returnApps().has(app)) return null
   const fallback = encodeURIComponent(dashboardUrl())
   return `intent://device-link/done#Intent;scheme=textbee;package=${app};S.browser_fallback_url=${fallback};end`
 }
 
 /**
- * True for the link page, and for any page that returns to it after login.
- * Those addresses can hold a code, so no third-party script may run there.
+ * True for a sign-in return page (the device link page or the app connect
+ * page), and for any login or sign-up page that returns to one. Those
+ * addresses can hold a code or a request id, so no third-party script may
+ * run there.
  */
-export function isLinkDeviceAddress(
+export function isSignInReturnAddress(
   pathname: string | null | undefined,
   search: string | null | undefined
 ): boolean {
   if (
-    pathname === LINK_DEVICE_PATH ||
-    pathname?.startsWith(`${LINK_DEVICE_PATH}/`)
+    SIGN_IN_RETURN_PATHS.some(
+      (path) => pathname === path || pathname?.startsWith(`${path}/`)
+    )
   ) {
     return true
   }
@@ -64,14 +79,22 @@ export function isLinkDeviceAddress(
   } catch {
     decoded = redirect
   }
-  return decoded.includes(LINK_DEVICE_PATH.slice(1))
+  let destination: string
+  try {
+    destination = new URL(decoded, 'http://localhost').pathname
+  } catch {
+    return false
+  }
+  return SIGN_IN_RETURN_PATHS.some(
+    (path) => destination === path || destination.startsWith(`${path}/`)
+  )
 }
 
-/** True when a same-origin path goes to the link page. */
-export function isLinkDevicePath(path: string): boolean {
+/** True when a same-origin path goes to a sign-in return page. */
+export function isSignInReturnPath(path: string): boolean {
   try {
     const url = new URL(path, 'http://localhost')
-    return isLinkDeviceAddress(url.pathname, '')
+    return isSignInReturnAddress(url.pathname, '')
   } catch {
     return false
   }

@@ -10,6 +10,7 @@ import {
   RUN_BUDGET_MS,
   STALE_AFTER_MS,
   staleAfterMs,
+  UNSET_HEARTBEAT_WINDOW_MS,
 } from './heartbeat-check.task'
 import { setPlatformValues } from '../app-settings'
 
@@ -299,7 +300,7 @@ describe('HeartbeatCheckTask', () => {
     expect(ops[0].updateOne.filter._id).toEqual(stale[1]._id)
   })
 
-  describe('offline limit', () => {
+  describe('push limit', () => {
     const env = { ...process.env }
     const MIN = 60 * 1000
 
@@ -334,17 +335,29 @@ describe('HeartbeatCheckTask', () => {
       ).toBe(STALE_AFTER_MS)
     })
 
-    it('uses the period plus 15 minutes for build 22', () => {
-      expect(staleAfterMs({ _id: new Types.ObjectId(), appVersionCode: 22 })).toBe(45 * MIN)
+    it('reads the heartbeat build first', () => {
+      const device = {
+        _id: new Types.ObjectId(),
+        appVersionCode: 30,
+        appVersionInfo: { versionCode: 21 },
+        configOverrides: { periodicJobMinutes: 120 },
+      }
+      expect(staleAfterMs(device)).toBe(STALE_AFTER_MS)
+    })
+
+    it('uses the period for build 22, and at least 30 minutes', () => {
+      expect(staleAfterMs({ _id: new Types.ObjectId(), appVersionCode: 22 })).toBe(30 * MIN)
       expect(
         staleAfterMs({
           _id: new Types.ObjectId(),
           appVersionInfo: { versionCode: 22 },
           configOverrides: { periodicJobMinutes: 120 },
         }),
-      ).toBe(135 * MIN)
+      ).toBe(120 * MIN)
+      setPlatformValues({ periodicJobMinutes: 15 })
+      expect(staleAfterMs({ _id: new Types.ObjectId(), appVersionCode: 23 })).toBe(30 * MIN)
       setPlatformValues({ periodicJobMinutes: 60 })
-      expect(staleAfterMs({ _id: new Types.ObjectId(), appVersionCode: 23 })).toBe(75 * MIN)
+      expect(staleAfterMs({ _id: new Types.ObjectId(), appVersionCode: 23 })).toBe(60 * MIN)
     })
 
     it('reads the version and the overrides with each stale device', async () => {
@@ -363,13 +376,13 @@ describe('HeartbeatCheckTask', () => {
 
     it('pushes only the devices past their own limit', async () => {
       const build21 = silentFor(40, { appVersionCode: 21 })
-      const build22Due = silentFor(50, { appVersionCode: 22 })
-      const build22NotDue = silentFor(40, { appVersionInfo: { versionCode: 22 } })
+      const build22Due = silentFor(35, { appVersionCode: 22 })
+      const build22NotDue = silentFor(25, { appVersionInfo: { versionCode: 22 } })
       const build22LongPeriod = silentFor(100, {
         appVersionCode: 22,
         configOverrides: { periodicJobMinutes: 120 },
       })
-      const build22LongPeriodDue = silentFor(140, {
+      const build22LongPeriodDue = silentFor(125, {
         appVersionCode: 22,
         configOverrides: { periodicJobMinutes: 120 },
       })
@@ -389,6 +402,44 @@ describe('HeartbeatCheckTask', () => {
         build22LongPeriodDue.user,
         neverReported.user,
       ])
+    })
+  })
+
+  describe('device selection', () => {
+    const DAY = 24 * 60 * 60 * 1000
+
+    // The two conditions on heartbeatEnabled and lastHeartbeat, as sent to the database
+    async function selection() {
+      await task.run()
+      const filter = deviceModel.find.mock.calls[0][0]
+      expect(filter.heartbeatEnabled).toBeUndefined()
+      expect(filter.enabled).toBe(true)
+      return filter.$or
+    }
+
+    it('selects a device with the setting on, however long it is silent', async () => {
+      const staleBefore = new Date(clock - STALE_AFTER_MS)
+      expect((await selection())[0]).toEqual({
+        heartbeatEnabled: true,
+        $or: [{ lastHeartbeat: null }, { lastHeartbeat: { $lt: staleBefore } }],
+      })
+    })
+
+    it('selects a device without a saved setting only if it reported in the last 30 days', async () => {
+      const conditions = await selection()
+      expect(UNSET_HEARTBEAT_WINDOW_MS).toBe(30 * DAY)
+      expect(conditions[1]).toEqual({
+        heartbeatEnabled: null,
+        lastHeartbeat: {
+          $gte: new Date(clock - 30 * DAY),
+          $lt: new Date(clock - STALE_AFTER_MS),
+        },
+      })
+    })
+
+    it('has no condition that takes a device with the setting off', async () => {
+      const conditions = await selection()
+      expect(conditions.map((c) => c.heartbeatEnabled)).toEqual([true, null])
     })
   })
 

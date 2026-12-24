@@ -25,11 +25,13 @@ import {
 import Link from 'next/link'
 import { useToast } from '@/hooks/use-toast'
 import { Routes } from '@/config/routes'
+import { deriveBillingState } from '@/lib/billing'
 import {
   useDeleteDevice,
   useDeviceLinkSettings,
   useDevices,
   useSetDefaultDevice,
+  useSetOfflineAlerts,
   useSubscription,
   type Device,
 } from '@/lib/api'
@@ -48,6 +50,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
@@ -58,6 +61,7 @@ import AddDeviceDialog, { type AddDeviceHandle } from './add-device-dialog'
 import GenerateApiKey, {
   type GenerateApiKeyHandle,
 } from '../api-keys/generate-api-key'
+import { NoPushTag, showsNoPush } from './no-push'
 import { SimNumbersDialog } from './sim-numbers-dialog'
 import { savedSimNumbers } from '@/lib/sim-slots'
 import {
@@ -70,7 +74,7 @@ import {
   type DevicePresence,
 } from './device-presence'
 import { HintPopover, SmartphoneCheck } from '@/components/shared/hint-popover'
-import { shortDate } from '@/lib/device-link'
+import { shortDate, signInOffered } from '@/lib/device-link'
 import {
   DeviceVersionCandidate,
   formatDeviceVersion,
@@ -144,14 +148,14 @@ function PresenceStatus({ device }: { device: Device }) {
   )
 }
 
-// The dashboard's Disconnect device turned it off: the status says so, and
+// The account turned it off outside the app: the status says so, and
 // its explanation says how to get it back
 // signInOn: the row has a Reconnect button; without it the text says where to reconnect
 function DisconnectedStatus({ device, signInOn }: { device: Device; signInOn: boolean }) {
   const date = shortDate(device.disconnectedAt)
   return (
     <HintPopover
-      hint={`Disconnected in the dashboard${date ? ` on ${date}` : ''}. This device cannot send or receive messages until you reconnect it.${signInOn ? '' : ' Reconnect it from the textbee app.'}`}
+      hint={`Turned off${date ? ` on ${date}` : ''}. This device cannot send or receive messages until you reconnect it.${signInOn ? '' : ' Reconnect it from the textbee app.'}`}
       contentLabel='Status details'
       className={cn('text-warning', STATUS_CHIP, 'max-md:bg-warning/10')}
     >
@@ -173,14 +177,15 @@ const PRESENCE_DOT: Record<DevicePresence, string> = {
 function DeviceTags({ device }: { device: Device }) {
   const smsOff = reportsSmsPermissionOff(device)
   const outdated = isDeviceOutdated(device as DeviceVersionCandidate)
-  if (!device.isDefault && !smsOff && !outdated) return null
+  const noPush = showsNoPush(device)
+  if (!device.isDefault && !smsOff && !outdated && !noPush) return null
 
   return (
     <div
       className={cn(
         'mt-1 flex flex-wrap items-center gap-1 max-md:mt-0',
         // The Update chip is phone only, so without other tags the line is empty on desktop.
-        !device.isDefault && !smsOff && 'md:hidden'
+        !device.isDefault && !smsOff && !noPush && 'md:hidden'
       )}
     >
       {device.isDefault && (
@@ -211,6 +216,7 @@ function DeviceTags({ device }: { device: Device }) {
           SMS permission off
         </Badge>
       )}
+      <NoPushTag device={device} />
       {outdated && (
         <a
           href={Routes.downloadAndroidApp}
@@ -329,8 +335,9 @@ export default function DeviceList() {
   })
 
   const { data: currentSubscription } = useSubscription()
+  const { hasPaymentIssue } = deriveBillingState(currentSubscription)
   // Reconnect uses the code from the app, so it shows while sign-in is on
-  const signInOn = useDeviceLinkSettings().data?.enabled === true
+  const signInOn = signInOffered(useDeviceLinkSettings().data)
   const reconnect = (device: Device) =>
     addDeviceRef.current?.open({ id: device._id, name: formatDeviceName(device) })
   const simNumbersDevice = devices?.find((d) => d._id === simNumbersDeviceId)
@@ -377,6 +384,31 @@ export default function DeviceList() {
       },
     })
 
+  const { mutate: setOfflineAlerts, isPending: isSettingOfflineAlerts } =
+    useSetOfflineAlerts()
+
+  const handleOfflineAlerts = (id: string, enabled: boolean) =>
+    setOfflineAlerts(
+      { id, enabled },
+      {
+        onSuccess: () => {
+          toast({
+            title: enabled ? 'Offline alerts on' : 'Offline alerts off',
+            description: enabled
+              ? 'We tell you when this device goes offline.'
+              : 'We no longer tell you when this device goes offline.',
+          })
+        },
+        onError: (err: unknown) => {
+          toast({
+            variant: 'destructive',
+            title: 'Could not change offline alerts',
+            description: errorMessage(err),
+          })
+        },
+      }
+    )
+
   const handleCopyId = (id: string) => {
     navigator.clipboard.writeText(id)
     toast({
@@ -387,7 +419,7 @@ export default function DeviceList() {
   return (
     <>
       <AddDeviceDialog ref={addDeviceRef} />
-      <GenerateApiKey ref={generateApiKeyRef} showTrigger={false} />
+      <GenerateApiKey ref={generateApiKeyRef} showTrigger={false} purpose='device' />
       {/* Below md the shell is dropped: a compact header row sits above one
           bordered list surface. */}
       <Card className='min-w-0 max-w-full max-md:rounded-none max-md:border-0 max-md:bg-transparent max-md:p-0'>
@@ -452,15 +484,17 @@ export default function DeviceList() {
                 </p>
               </div>
               {/* The dashboard has no /pricing route: this used to 404. */}
-              <Button variant='outline' size='sm' asChild className='shrink-0'>
-                <Link
-                  href={`${Routes.landingPage}/pricing`}
-                  target='_blank'
-                  rel='noopener noreferrer'
-                >
-                  Upgrade plan
-                </Link>
-              </Button>
+              {!hasPaymentIssue && (
+                <Button variant='outline' size='sm' asChild className='shrink-0'>
+                  <Link
+                    href={`${Routes.landingPage}/pricing`}
+                    target='_blank'
+                    rel='noopener noreferrer'
+                  >
+                    Upgrade plan
+                  </Link>
+                </Button>
+              )}
             </div>
           )}
           <div className='-my-2 max-md:my-0'>
@@ -743,6 +777,16 @@ export default function DeviceList() {
                         >
                           SIM numbers
                         </DropdownMenuItem>
+                        {/* Absent means on */}
+                        <DropdownMenuCheckboxItem
+                          checked={device.offlineAlertsEnabled !== false}
+                          disabled={isSettingOfflineAlerts}
+                          onCheckedChange={(checked) =>
+                            handleOfflineAlerts(device._id, checked === true)
+                          }
+                        >
+                          Offline alerts
+                        </DropdownMenuCheckboxItem>
                         <DropdownMenuItem
                           className='text-destructive focus:text-destructive'
                           onClick={() =>

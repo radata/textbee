@@ -1,4 +1,4 @@
-import { HttpException } from '@nestjs/common'
+import { HttpException, HttpStatus } from '@nestjs/common'
 import * as crypto from 'crypto'
 import axios from 'axios'
 import * as dns from 'dns'
@@ -9,7 +9,8 @@ import {
 } from './webhook.service'
 import { DEVICE_HIDDEN_FIELDS } from '../gateway/schemas/device.schema'
 import { WebhookEvent } from './webhook-event.enum'
-import { Types } from 'mongoose'
+import { ZAPIER_CLIENT_KEY } from '../app-connections/zapier-app'
+import mongoose, { Types } from 'mongoose'
 
 jest.mock('axios')
 jest.mock('dns')
@@ -36,10 +37,14 @@ const build = () => {
       .mockImplementation(async (filter) => filter._id.$in.length),
   }
 
+  const webhookQueueService: any = {
+    addZapierHookEndedJob: jest.fn().mockResolvedValue(undefined),
+  }
+
   const service = new WebhookService(
     webhookSubscriptionModel,
     webhookNotificationModel,
-    {} as any, // webhookQueueService
+    webhookQueueService,
     {} as any, // mailService
     {} as any, // usersService
     billingService,
@@ -52,6 +57,7 @@ const build = () => {
     webhookNotificationModel,
     billingService,
     deviceModel,
+    webhookQueueService,
   }
 }
 
@@ -261,6 +267,60 @@ describe('WebhookService', () => {
     })
   })
 
+  describe('own API address', () => {
+    const ownUrl = 'https://api.textbee.dev/api/v1/gateway/send-sms'
+    const user = { _id: 'user_1' }
+    const update = async (stored: string, updateWebhookDto: any) => {
+      const { service, webhookSubscriptionModel } = build()
+      const doc: any = {
+        deliveryUrl: stored,
+        isActive: true,
+        save: jest.fn().mockResolvedValue(undefined),
+      }
+      webhookSubscriptionModel.findOne.mockResolvedValue(doc)
+      await service.update({ user, webhookId: 'wh_1', updateWebhookDto })
+      return doc
+    }
+
+    it('is refused on create', async () => {
+      const { service, webhookSubscriptionModel } = build()
+      webhookSubscriptionModel.countDocuments.mockResolvedValue(0)
+
+      await expect(
+        service.create({
+          user,
+          createWebhookDto: {
+            events: [WebhookEvent.MESSAGE_RECEIVED],
+            deliveryUrl: ownUrl,
+            signingSecret: 'a'.repeat(20),
+          },
+        }),
+      ).rejects.toThrow("This is textbee's own address")
+      expect(webhookSubscriptionModel.create).not.toHaveBeenCalled()
+    })
+
+    it('is refused when an update changes the address to it', async () => {
+      await expect(
+        update('https://example.com/hook', { deliveryUrl: ownUrl }),
+      ).rejects.toThrow("This is textbee's own address")
+    })
+
+    it('does not stop other edits of a webhook that already has it', async () => {
+      const doc = await update(ownUrl, { deliveryUrl: ownUrl, isActive: false })
+
+      expect(doc.save).toHaveBeenCalled()
+      expect(doc.isActive).toBe(false)
+    })
+
+    it('can be replaced', async () => {
+      const doc = await update(ownUrl, {
+        deliveryUrl: 'https://example.com/hook',
+      })
+
+      expect(doc.deliveryUrl).toBe('https://example.com/hook')
+    })
+  })
+
   describe('device filter', () => {
     const user = { _id: '507f1f77bcf86cd799439011' }
     const d1 = '664a9b8cd0e1f2a3b4c5d6e8'
@@ -467,6 +527,117 @@ describe('WebhookService', () => {
       expect(deviceModel.countDocuments).not.toHaveBeenCalled()
     })
 
+    it('checks the stored webhook before the change and saves only if it still holds', async () => {
+      const { service, webhookSubscriptionModel } = build()
+      const subscription: any = { isActive: true, save: jest.fn() }
+      webhookSubscriptionModel.findOne.mockResolvedValue(subscription)
+      const seen: unknown[] = []
+      const beforeChange = jest.fn(async (current: any) => {
+        seen.push(current.isActive)
+        return { isActive: true }
+      })
+
+      await service.update({
+        user,
+        webhookId: 'wh_1',
+        updateWebhookDto: { isActive: true, name: 'n' },
+        beforeChange,
+      })
+
+      expect(beforeChange).toHaveBeenCalledWith(subscription)
+      expect(seen).toEqual([true])
+      expect(subscription.$where).toEqual({ isActive: true })
+      expect(subscription.save).toHaveBeenCalledTimes(1)
+    })
+
+    it('saves nothing when the check refuses', async () => {
+      const { service, webhookSubscriptionModel } = build()
+      const subscription: any = { isActive: false, save: jest.fn() }
+      webhookSubscriptionModel.findOne.mockResolvedValue(subscription)
+      const refused = new HttpException('no', HttpStatus.FORBIDDEN)
+
+      await expect(
+        service.update({
+          user,
+          webhookId: 'wh_1',
+          updateWebhookDto: { isActive: true },
+          beforeChange: async () => {
+            throw refused
+          },
+        }),
+      ).rejects.toBe(refused)
+      expect(subscription.isActive).toBe(false)
+      expect(subscription.save).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      [
+        'a filter miss',
+        new mongoose.Error.DocumentNotFoundError(
+          JSON.stringify({ _id: 'wh_1', isActive: true }),
+        ),
+      ],
+      [
+        'a version miss',
+        new mongoose.Error.VersionError({ _doc: { _id: 'wh_1' } } as any, 0, [
+          'events',
+        ]),
+      ],
+    ])('answers 409 on %s at the save', async (_label, saveError) => {
+      const { service, webhookSubscriptionModel } = build()
+      const subscription: any = {
+        isActive: true,
+        save: jest.fn().mockRejectedValue(saveError),
+      }
+      webhookSubscriptionModel.findOne.mockResolvedValue(subscription)
+
+      await expect(
+        service.update({
+          user,
+          webhookId: 'wh_1',
+          updateWebhookDto: {
+            isActive: true,
+            events: [WebhookEvent.MESSAGE_RECEIVED],
+          },
+          beforeChange: async () => ({ isActive: true }),
+        }),
+      ).rejects.toMatchObject({ status: 409 })
+    })
+
+    it('passes other save errors on unchanged', async () => {
+      const { service, webhookSubscriptionModel } = build()
+      const other = new Error('connection lost')
+      const subscription: any = {
+        isActive: true,
+        save: jest.fn().mockRejectedValue(other),
+      }
+      webhookSubscriptionModel.findOne.mockResolvedValue(subscription)
+
+      await expect(
+        service.update({
+          user,
+          webhookId: 'wh_1',
+          updateWebhookDto: { isActive: true },
+          beforeChange: async () => ({ isActive: true }),
+        }),
+      ).rejects.toBe(other)
+    })
+
+    it('sets no save filter without a check', async () => {
+      const { service, webhookSubscriptionModel } = build()
+      const subscription: any = { isActive: false, save: jest.fn() }
+      webhookSubscriptionModel.findOne.mockResolvedValue(subscription)
+
+      await service.update({
+        user,
+        webhookId: 'wh_1',
+        updateWebhookDto: { isActive: true },
+      })
+
+      expect(subscription.$where).toBeUndefined()
+      expect(subscription.isActive).toBe(true)
+    })
+
     describe('delivery', () => {
       const deliver = async (sms: Record<string, unknown>) => {
         const webhookSubscriptionModel: any = {
@@ -512,6 +683,56 @@ describe('WebhookService', () => {
         const filter = await deliver({ _id: 's1' })
         expect(filter.$or).toEqual(unrestricted)
       })
+    })
+  })
+
+  describe('sendZapierHookEnded', () => {
+    const url = 'https://hooks.zapier.com/hooks/standard/1/abc/'
+    let log: jest.SpyInstance
+    beforeEach(() => {
+      log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+    })
+    afterEach(() => log.mockRestore())
+
+    it('sends one DELETE through the guarded agents, with a timeout and no redirect', async () => {
+      const { service } = build()
+      mockedAxios.delete.mockResolvedValue({ status: 200, data: '' })
+      await service.sendZapierHookEnded('ws_1', url)
+
+      expect(mockedAxios.delete).toHaveBeenCalledTimes(1)
+      const [sentTo, config] = mockedAxios.delete.mock.calls[0] as any
+      expect(sentTo).toBe(url)
+      expect(config).toMatchObject({ timeout: 10000, maxRedirects: 0, proxy: false })
+      expect(config.signal).toBeInstanceOf(AbortSignal)
+      expect(config.httpAgent).toBe((service as any).deliveryHttpAgent)
+      expect(config.httpsAgent).toBe((service as any).deliveryHttpsAgent)
+    })
+
+    it.each([
+      'http://hooks.zapier.com/hooks/standard/1/abc/',
+      'https://hooks.zapier.com:8443/a',
+      'https://hooks.zapier.com.example.com/a',
+      'https://hooks.zapier.com@example.com/a',
+      'https://evil-hooks.zapier.com/a',
+      'https://a.hooks.zapier.com/a',
+      'https://zapier.com/a',
+      'https://example.com/hooks.zapier.com',
+      'not a url',
+    ])('sends nothing to %s', async (other) => {
+      const { service } = build()
+      await service.sendZapierHookEnded('ws_1', other)
+      expect(mockedAxios.delete).not.toHaveBeenCalled()
+    })
+
+    it('does not throw or repeat when Zapier fails, and logs no address', async () => {
+      const { service } = build()
+      mockedAxios.delete.mockRejectedValueOnce(new Error('timeout'))
+      await service.sendZapierHookEnded('ws_1', url)
+      mockedAxios.delete.mockResolvedValueOnce({ status: 500, data: '' })
+      await service.sendZapierHookEnded('ws_1', url)
+      expect(mockedAxios.delete).toHaveBeenCalledTimes(2)
+      expect(log).toHaveBeenCalledTimes(2)
+      expect(JSON.stringify(log.mock.calls)).not.toContain('abc')
     })
   })
 
@@ -580,6 +801,18 @@ describe('WebhookService', () => {
       expect(webhookSubscriptionModel.create).toHaveBeenCalledTimes(1)
     })
 
+    it('stores the API key that created the webhook, and nothing without one', async () => {
+      const { service, webhookSubscriptionModel } = setup({ webhookLimit: 10 }, 0)
+      const keyId = new Types.ObjectId()
+
+      await service.create({ user, createWebhookDto: createDto, createdByApiKey: keyId })
+      await service.create({ user, createWebhookDto: createDto })
+
+      const [[withKey], [withoutKey]] = webhookSubscriptionModel.create.mock.calls
+      expect(withKey.createdByApiKey).toBe(keyId)
+      expect(withoutKey).not.toHaveProperty('createdByApiKey')
+    })
+
     it('does not cap the limit at 25', async () => {
       const { service, webhookSubscriptionModel } = setup({ webhookLimit: 100 }, 60)
 
@@ -631,7 +864,12 @@ describe('WebhookService', () => {
 
       const pipeline = webhookNotificationModel.aggregate.mock.calls[0][0]
       expect(pipeline[pipeline.length - 1]).toEqual({
-        $project: { 'webhookSubscriptionData.signingSecret': 0 },
+        $project: {
+          'webhookSubscriptionData.signingSecret': 0,
+          'webhookSubscriptionData.createdByClientKey': 0,
+          'webhookSubscriptionData.appDeliveryUrl': 0,
+          deviceRef: 0,
+        },
       })
     })
 
@@ -949,6 +1187,129 @@ describe('WebhookService', () => {
       },
     )
 
+    it.each([
+      [2, false],
+      [5, false],
+      [6, true],
+      // Retried under the older limit of 10
+      [8, true],
+    ])(
+      'retries a 429 until the 7th attempt, on any webhook (attempts before: %i, aborted: %s)',
+      async (before, aborted) => {
+        const { service, webhookSubscriptionModel, webhookNotificationModel } = build()
+        const notif = { ...notification(), deliveryAttemptCount: before }
+        webhookNotificationModel.findOneAndUpdate.mockResolvedValue(notif)
+        webhookSubscriptionModel.findById.mockResolvedValue(activeSubscription())
+        mockedAxios.post.mockRejectedValue({ response: { status: 429, data: '' } })
+
+        await service.attemptWebhookDelivery('wn_1')
+
+        expect(notif.errorType).toBe('retryable')
+        expect(!!notif.deliveryAttemptAbortedAt).toBe(aborted)
+        expect(!!notif.nextDeliveryAttemptAt).toBe(!aborted)
+      },
+    )
+
+    describe('410', () => {
+      const deliver410 = async (
+        subscription: Record<string, unknown>,
+        { matchedCount = 1, before = 0 } = {},
+      ) => {
+        const built = build()
+        const notif = { ...notification(), deliveryAttemptCount: before }
+        built.webhookNotificationModel.findOneAndUpdate.mockResolvedValue(notif)
+        built.webhookSubscriptionModel.findById.mockResolvedValue(
+          activeSubscription(subscription),
+        )
+        built.webhookSubscriptionModel.updateOne.mockResolvedValue({ matchedCount })
+        mockedAxios.post.mockRejectedValue({ response: { status: 410, data: '' } })
+        await built.service.attemptWebhookDelivery('wn_1')
+        const deletes = built.webhookSubscriptionModel.updateOne.mock.calls.filter(
+          ([, update]: any) => update.$set?.deletedAt,
+        )
+        return { ...built, notif, deletes }
+      }
+
+      it('stops at once and deletes a webhook that a connected app added', async () => {
+        const { notif, deletes, webhookQueueService } = await deliver410({
+          createdByClientKey: ZAPIER_CLIENT_KEY,
+          deliveryUrl: 'https://hooks.zapier.com/hooks/standard/1/a/',
+        })
+        expect(notif.deliveryAttemptAbortedAt).toBeInstanceOf(Date)
+        expect(notif.nextDeliveryAttemptAt).toBeUndefined()
+        expect(notif.httpStatusCode).toBe(410)
+        expect(deletes).toHaveLength(1)
+        expect(deletes[0][0]).toEqual({
+          _id: 'ws_1',
+          deliveryUrl: 'https://hooks.zapier.com/hooks/standard/1/a/',
+          deletedAt: null,
+        })
+        expect(deletes[0][1].$set.isActive).toBe(false)
+        expect(deletes[0][1].$push.notes).toEqual({
+          at: expect.any(Date),
+          text: 'Deleted: the address answered 410 (gone).',
+        })
+        // Zapier said it is gone, so it needs no call
+        expect(webhookQueueService.addZapierHookEndedJob).not.toHaveBeenCalled()
+      })
+
+      it('does the same for any other connected app', async () => {
+        const { deletes } = await deliver410({ createdByClientKey: 'ck-claude' })
+        expect(deletes).toHaveLength(1)
+      })
+
+      it.each([
+        ['made in the dashboard', {}],
+        ['made with a key, and no stored clientKey', { createdByApiKey: 'key_1' }],
+        [
+          'of an app whose address someone else set',
+          {
+            createdByClientKey: ZAPIER_CLIENT_KEY,
+            appDeliveryUrl: 'https://hooks.zapier.com/hooks/standard/1/a/',
+          },
+        ],
+      ])('retries and keeps a webhook %s, as any 4xx', async (_name, fields) => {
+        const first = await deliver410(fields)
+        expect(first.deletes).toHaveLength(0)
+        expect(first.notif.deliveryAttemptAbortedAt).toBeUndefined()
+        expect(first.notif.nextDeliveryAttemptAt).toBeInstanceOf(Date)
+
+        const third = await deliver410(fields, { before: 2 })
+        expect(third.deletes).toHaveLength(0)
+        expect(third.notif.deliveryAttemptAbortedAt).toBeInstanceOf(Date)
+      })
+
+      it('keeps retrying when the address changed since the delivery was sent', async () => {
+        const { notif } = await deliver410(
+          { createdByClientKey: 'ck-claude' },
+          { matchedCount: 0 },
+        )
+        expect(notif.deliveryAttemptAbortedAt).toBeUndefined()
+        expect(notif.nextDeliveryAttemptAt).toBeInstanceOf(Date)
+      })
+
+      it('still records the attempt when the delete fails', async () => {
+        const error = jest.spyOn(console, 'error').mockImplementation(() => undefined)
+        const built = build()
+        const notif = notification()
+        built.webhookNotificationModel.findOneAndUpdate.mockResolvedValue(notif)
+        built.webhookSubscriptionModel.findById.mockResolvedValue(
+          activeSubscription({ createdByClientKey: 'ck-claude' }),
+        )
+        built.webhookSubscriptionModel.updateOne
+          .mockRejectedValueOnce(new Error('database down'))
+          .mockResolvedValue(undefined)
+        mockedAxios.post.mockRejectedValue({ response: { status: 410, data: '' } })
+
+        await built.service.attemptWebhookDelivery('wn_1')
+
+        expect(notif.deliveryAttemptCount).toBe(1)
+        expect(notif.nextDeliveryAttemptAt).toBeInstanceOf(Date)
+        expect(notif.save).toHaveBeenCalled()
+        error.mockRestore()
+      })
+    })
+
     it('still aborts a 5xx after the 10th attempt', async () => {
       const { service, webhookSubscriptionModel, webhookNotificationModel } = build()
       const notif = { ...notification(), deliveryAttemptCount: 9 }
@@ -1154,7 +1515,7 @@ describe('WebhookService repeated reports', () => {
   })
 })
 
-describe('WebhookService payload simUsed', () => {
+describe('WebhookService message payload', () => {
   const setup = () => {
     const webhookSubscriptionModel: any = {
       find: jest.fn().mockResolvedValue([
@@ -1218,6 +1579,25 @@ describe('WebhookService payload simUsed', () => {
     )
 
     expect(payload.simUsed).toEqual({ slotIndex: 0 })
+  })
+
+  it.each([
+    'MESSAGE_RECEIVED',
+    'MESSAGE_SENT',
+    'MESSAGE_DELIVERED',
+    'MESSAGE_FAILED',
+    'UNKNOWN_STATE',
+  ])('adds the stored contactNumber to %s and changes no other field', async (event) => {
+    const sms = { _id: 's1', sender: '0555 555 0123', recipient: '0555 555 0123' }
+    const before = await setup().payloadFor(sms, event)
+    const after = await setup().payloadFor({ ...sms, contactNumber: '+15555550123' }, event)
+
+    expect(before).not.toHaveProperty('contactNumber')
+    expect(after).toEqual({
+      ...before,
+      contactNumber: '+15555550123',
+      idempotencyKey: expect.any(String),
+    })
   })
 
   it('leaves the payload unchanged when no SIM was reported', async () => {
@@ -1303,5 +1683,274 @@ describe('WebhookService payload error text', () => {
     expect(payload.errorName).toBe('PUSH_TOKEN_NOT_REGISTERED')
     expect(payload.errorMessage).toContain('register it again')
     expect(payload).not.toHaveProperty('deviceMessage')
+  })
+})
+
+describe('WebhookService auto-disable email', () => {
+  const env = { ...process.env }
+
+  afterEach(() => {
+    process.env = { ...env }
+  })
+
+  const addZapierHookEndedJob = jest.fn().mockResolvedValue(undefined)
+
+  // Runs the job for one failing webhook and returns the mails it sent
+  const run = async (subscription: Record<string, unknown> = {}) => {
+    const sendEmailFromTemplate = jest.fn().mockResolvedValue(undefined)
+    const service = new WebhookService(
+      {
+        find: jest
+          .fn()
+          .mockResolvedValue([{ _id: 'ws_1', user: 'u1', ...subscription }]),
+        updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      } as any,
+      {
+        aggregate: jest
+          .fn()
+          .mockResolvedValueOnce([{ _id: 'ws_1', count: 1000 }])
+          .mockResolvedValueOnce([]),
+      } as any,
+      { addZapierHookEndedJob } as any,
+      { sendEmailFromTemplate } as any,
+      {
+        findOne: jest
+          .fn()
+          .mockResolvedValue({ _id: 'u1', email: 'sam@example.com' }),
+      } as any,
+      {} as any,
+      {} as any,
+    )
+
+    await (service as any).disableSubscriptionsWithHighFailureRate()
+    return sendEmailFromTemplate.mock.calls
+  }
+
+  it('links the button to the webhooks page', async () => {
+    process.env.APP_PUBLIC_URL = 'https://app.example.com'
+    delete process.env.ADMIN_EMAIL
+
+    const mails = await run()
+
+    expect(mails).toHaveLength(1)
+    expect(mails[0][0].context.ctaUrl).toBe(
+      'https://app.example.com/dashboard/webhooks',
+    )
+  })
+
+  it('tells Zapier about a paused webhook of its app, and nobody else', async () => {
+    delete process.env.ADMIN_EMAIL
+    addZapierHookEndedJob.mockClear()
+    const deliveryUrl = 'https://hooks.zapier.com/hooks/standard/1/abc/'
+
+    await run({ deliveryUrl })
+    await run({ deliveryUrl, createdByClientKey: 'ck-claude' })
+    await run({
+      deliveryUrl: 'https://example.com/hook',
+      createdByClientKey: ZAPIER_CLIENT_KEY,
+    })
+    await run({
+      deliveryUrl,
+      createdByClientKey: ZAPIER_CLIENT_KEY,
+      appDeliveryUrl: 'https://hooks.zapier.com/hooks/standard/1/app/',
+    })
+    expect(addZapierHookEndedJob).not.toHaveBeenCalled()
+
+    await run({ deliveryUrl, createdByClientKey: ZAPIER_CLIENT_KEY })
+    expect(addZapierHookEndedJob.mock.calls).toEqual([['ws_1', deliveryUrl]])
+  })
+
+  it('sends the owner of a Zapier webhook to Zapier, and nobody else', async () => {
+    process.env.APP_PUBLIC_URL = 'https://app.example.com'
+    delete process.env.ADMIN_EMAIL
+    const deliveryUrl = 'https://hooks.zapier.com/hooks/standard/1/abc/'
+
+    const [[zapier]] = await run({
+      deliveryUrl,
+      createdByClientKey: ZAPIER_CLIENT_KEY,
+    })
+    expect(zapier.context).toMatchObject({
+      isZapier: true,
+      ctaUrl: 'https://zapier.com/app/zaps',
+      ctaLabel: 'Open your Zaps',
+    })
+    expect(zapier.context.preheader).toContain('in Zapier')
+
+    // "Webhooks by Zapier", which the user added without the app
+    const [[own]] = await run({ deliveryUrl })
+    expect(own.context).toMatchObject({
+      isZapier: false,
+      ctaUrl: 'https://app.example.com/dashboard/webhooks',
+      ctaLabel: 'Re-enable in dashboard',
+    })
+    expect(own.context.preheader).not.toContain('Zapier')
+  })
+
+  it('names only the host in both emails', async () => {
+    process.env.ADMIN_EMAIL = 'admin@example.com'
+
+    const mails = await run({
+      deliveryUrl: 'https://u:userinfo@hooks.example.com/in/pathpart?k=querypart',
+    })
+
+    expect(mails.map(([mail]) => mail.template)).toEqual([
+      'webhook-subscription-disabled',
+      'webhook-auto-disable-admin-summary',
+    ])
+    expect(mails[0][0].context.deliveryHost).toBe('hooks.example.com')
+    expect(mails[0][1].redactContextKeys).toEqual(['deliveryHost'])
+    expect(mails[1][0].context.rows[0].deliveryHost).toBe('hooks.example.com')
+    expect(JSON.stringify(mails)).not.toMatch(/userinfo|pathpart|querypart/)
+  })
+
+  it.each([
+    ['https://n8n.example.com/webhook-test/a', true, false],
+    ['https://api.textbee.dev/api/v1/webhooks', false, true],
+    ['https://example.com/hook', false, false],
+  ])('tells the template what is wrong with %s', async (url, n8n, own) => {
+    delete process.env.ADMIN_EMAIL
+
+    const [[mail]] = await run({ deliveryUrl: url })
+
+    expect(mail.context).toMatchObject({ isN8nTest: n8n, isOwnApi: own })
+  })
+})
+
+describe('WebhookService.deliverDeviceEvent', () => {
+  const userId = new Types.ObjectId()
+  const deviceId = new Types.ObjectId()
+  const subscriptionId = new Types.ObjectId()
+  const lastHeartbeat = new Date('2026-12-14T09:30:00Z')
+  const occurredAt = new Date('2026-12-14T12:00:00Z')
+
+  const setup = (subscriptions: any[]) => {
+    const webhookSubscriptionModel: any = {
+      find: jest.fn().mockResolvedValue(subscriptions),
+    }
+    const webhookNotificationModel: any = {
+      create: jest.fn().mockResolvedValue({ _id: new Types.ObjectId() }),
+      updateOne: jest.fn(() => ({ exec: jest.fn() })),
+    }
+    const webhookQueueService: any = {
+      addWebhookDeliveryJob: jest.fn().mockResolvedValue(undefined),
+    }
+    const service = new WebhookService(
+      webhookSubscriptionModel,
+      webhookNotificationModel,
+      webhookQueueService,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    )
+    return {
+      service,
+      webhookSubscriptionModel,
+      webhookNotificationModel,
+      webhookQueueService,
+    }
+  }
+
+  const deliver = (
+    service: WebhookService,
+    event:
+      | WebhookEvent.DEVICE_OFFLINE
+      | WebhookEvent.DEVICE_ONLINE = WebhookEvent.DEVICE_OFFLINE,
+  ) =>
+    service.deliverDeviceEvent({
+      userId,
+      event,
+      deviceId,
+      deviceName: 'Office (samsung SM-A346E)',
+      lastHeartbeat,
+      offlineSince: lastHeartbeat,
+      occurredAt,
+    })
+
+  it('answers 0 when no subscription asks for the event', async () => {
+    const { service } = setup([])
+
+    await expect(deliver(service)).resolves.toBe(0)
+  })
+
+  it('finds the active subscriptions of the account for the event and device', async () => {
+    const { service, webhookSubscriptionModel } = setup([])
+
+    await deliver(service)
+
+    expect(webhookSubscriptionModel.find).toHaveBeenCalledWith({
+      user: userId,
+      events: { $in: [WebhookEvent.DEVICE_OFFLINE] },
+      isActive: true,
+      deletedAt: null,
+      $or: [
+        { deviceIds: { $exists: false } },
+        { deviceIds: { $size: 0 } },
+        { deviceIds: { $in: [deviceId] } },
+      ],
+    })
+  })
+
+  it('stores the device payload, without an SMS, and queues it', async () => {
+    const { service, webhookNotificationModel, webhookQueueService } = setup([
+      { _id: subscriptionId, deliveryUrl: 'https://example.com/hook' },
+    ])
+
+    await deliver(service)
+
+    const created = webhookNotificationModel.create.mock.calls[0][0]
+    expect(created).not.toHaveProperty('sms')
+    expect(created).toMatchObject({
+      webhookSubscription: subscriptionId,
+      event: WebhookEvent.DEVICE_OFFLINE,
+      deliveryUrl: 'https://example.com/hook',
+    })
+    expect(created.payload).toEqual({
+      webhookEvent: 'DEVICE_OFFLINE',
+      event: 'DEVICE_OFFLINE',
+      deviceId,
+      deviceName: 'Office (samsung SM-A346E)',
+      lastHeartbeat,
+      offlineSince: lastHeartbeat,
+      occurredAt,
+      webhookSubscriptionId: subscriptionId,
+      idempotencyKey: created.idempotencyKey,
+    })
+    expect(JSON.parse(JSON.stringify(created.payload)).deviceId).toBe(
+      String(deviceId),
+    )
+    expect(webhookQueueService.addWebhookDeliveryJob).toHaveBeenCalledTimes(1)
+  })
+
+  it('sends DEVICE_ONLINE with its own event name', async () => {
+    const { service, webhookNotificationModel } = setup([
+      { _id: subscriptionId, deliveryUrl: 'https://example.com/hook' },
+    ])
+
+    await deliver(service, WebhookEvent.DEVICE_ONLINE)
+
+    expect(
+      webhookNotificationModel.create.mock.calls[0][0].payload,
+    ).toMatchObject({
+      webhookEvent: 'DEVICE_ONLINE',
+      event: 'DEVICE_ONLINE',
+    })
+  })
+
+  it('keeps going when one subscription fails', async () => {
+    const { service, webhookNotificationModel } = setup([
+      { _id: new Types.ObjectId(), deliveryUrl: 'https://a.example.com' },
+      { _id: new Types.ObjectId(), deliveryUrl: 'https://b.example.com' },
+    ])
+    webhookNotificationModel.create
+      .mockRejectedValueOnce(new Error('write failed'))
+      .mockResolvedValueOnce({ _id: new Types.ObjectId() })
+    const log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+
+    // Only the delivery that was stored counts
+    await expect(deliver(service)).resolves.toBe(1)
+
+    expect(webhookNotificationModel.create).toHaveBeenCalledTimes(2)
+    log.mockRestore()
   })
 })

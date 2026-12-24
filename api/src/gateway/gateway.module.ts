@@ -4,12 +4,25 @@ import { Device, DeviceSchema } from './schemas/device.schema'
 import { DeviceTombstone, DeviceTombstoneSchema } from './schemas/device-tombstone.schema'
 import { GatewayController } from './gateway.controller'
 import { GatewayService } from './gateway.service'
+import { ConversationsController } from './conversations.controller'
+import {
+  CONVERSATION_REPAIR_QUEUE,
+  ConversationsService,
+} from './conversations.service'
+import { ConversationRepairProcessor } from './queue/conversation-repair.processor'
+import { ConversationRepairTask } from './tasks/conversation-repair.task'
+import {
+  ConversationRepair,
+  ConversationRepairSchema,
+} from './schemas/conversation-repair.schema'
+import { Conversation, ConversationSchema } from './schemas/conversation.schema'
 import { AuthModule } from '../auth/auth.module'
 import { UsersModule } from '../users/users.module'
 import { SMS, SMSSchema } from './schemas/sms.schema'
 import { SMSBatch, SMSBatchSchema } from './schemas/sms-batch.schema'
 import { SMSPartReport, SMSPartReportSchema } from './schemas/sms-part-report.schema'
 import { WebhookModule } from '../webhook/webhook.module'
+import { DeviceAlertsModule } from '../device-alerts/device-alerts.module'
 import { BillingModule } from '../billing/billing.module'
 import { BullModule } from '@nestjs/bull'
 import { ConfigModule, ConfigService } from '@nestjs/config'
@@ -31,6 +44,22 @@ import {
   DeviceLink,
   DeviceLinkSchema,
 } from '../device-links/schemas/device-link.schema'
+import { BulkJob, BulkJobSchema } from './bulk-jobs/schemas/bulk-job.schema'
+import {
+  BulkJobRow,
+  BulkJobRowSchema,
+} from './bulk-jobs/schemas/bulk-job-row.schema'
+import { BulkJobsController } from './bulk-jobs/bulk-jobs.controller'
+import { BULK_JOBS_QUEUE, BulkJobsService } from './bulk-jobs/bulk-jobs.service'
+import { BulkJobsProcessor } from './bulk-jobs/bulk-jobs.processor'
+import { BulkJobsTask } from './bulk-jobs/bulk-jobs.task'
+import { BulkWaveControl } from './bulk-jobs/bulk-wave-control'
+import {
+  MessageTemplate,
+  MessageTemplateSchema,
+} from './templates/message-template.schema'
+import { MessageTemplatesController } from './templates/message-templates.controller'
+import { MessageTemplatesService } from './templates/message-templates.service'
 
 @Module({
   imports: [
@@ -62,7 +91,13 @@ import {
       // Read and updated when a phone sign-in completes
       { name: DeviceLink.name, schema: DeviceLinkSchema },
       { name: IdempotencyKey.name, schema: IdempotencyKeySchema },
+      { name: BulkJob.name, schema: BulkJobSchema },
+      { name: BulkJobRow.name, schema: BulkJobRowSchema },
+      { name: Conversation.name, schema: ConversationSchema },
+      { name: ConversationRepair.name, schema: ConversationRepairSchema },
+      { name: MessageTemplate.name, schema: MessageTemplateSchema },
     ]),
+    BullModule.registerQueue({ name: BULK_JOBS_QUEUE }),
     BullModule.registerQueueAsync({
       name: 'sms',
       imports: [ConfigModule],
@@ -79,15 +114,34 @@ import {
         },
       }),
     }),
+    BullModule.registerQueue({
+      name: CONVERSATION_REPAIR_QUEUE,
+      defaultJobOptions: {
+        attempts: 5,
+        backoff: { type: 'exponential', delay: 10_000 },
+        // A finished job id blocks a repeat repair of the same device
+        removeOnComplete: { age: 24 * 3600 },
+        removeOnFail: { age: 7 * 24 * 3600 },
+      },
+    }),
     AuthModule,
     UsersModule,
     forwardRef(() => WebhookModule),
     forwardRef(() => BillingModule),
+    forwardRef(() => DeviceAlertsModule),
     ConfigModule,
   ],
-  controllers: [GatewayController],
+  controllers: [
+    GatewayController,
+    BulkJobsController,
+    ConversationsController,
+    MessageTemplatesController,
+  ],
   providers: [
     GatewayService,
+    ConversationsService,
+    ConversationRepairProcessor,
+    ConversationRepairTask,
     SmsQueueService,
     SmsQueueProcessor,
     SmsStatusUpdateTask,
@@ -95,7 +149,17 @@ import {
     SmsBatchStatusService,
     appConfigProviderFactory,
     IdempotencyInterceptor,
+    BulkJobsService,
+    BulkJobsProcessor,
+    BulkJobsTask,
+    BulkWaveControl,
+    MessageTemplatesService,
   ],
-  exports: [MongooseModule, GatewayService, SmsQueueService],
+  exports: [
+    MongooseModule,
+    GatewayService,
+    SmsQueueService,
+    ConversationsService,
+  ],
 })
 export class GatewayModule {}

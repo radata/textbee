@@ -10,8 +10,15 @@ import { InjectModel } from '@nestjs/mongoose'
 import {
   ApiKey,
   ApiKeyDocument,
+  APP_CONNECTION_KEY_SOURCE,
   DEVICE_LINK_KEY_SOURCE,
+  REPLACED_INSTALL_REVOKE,
 } from './schemas/api-key.schema'
+import {
+  AppConnection,
+  AppConnectionDocument,
+} from '../app-connections/schemas/app-connection.schema'
+import { ZAPIER_CLIENT_KEY } from '../app-connections/zapier-app'
 import {
   ApiKeyTombstone,
   ApiKeyTombstoneDocument,
@@ -20,12 +27,14 @@ import { Model, Types } from 'mongoose'
 import { User, UserDocument } from '../users/schemas/user.schema'
 import { Device, DeviceDocument } from '../gateway/schemas/device.schema'
 import { API_KEY_DEVICE_WINDOW_MS } from '../gateway/api-key-usage'
+import { resolveSetting } from '../gateway/app-settings'
 import axios from 'axios'
 import {
   PasswordReset,
   PasswordResetDocument,
 } from './schemas/password-reset.schema'
 import { MailService } from '../mail/mail.service'
+import { appPublicUrl } from '../mail/email-links'
 import { TurnstileService } from '../common/turnstile.service'
 import { escapeRegExp } from '../common/escape-regexp'
 import { pickLocation } from '../common/client-address'
@@ -44,10 +53,20 @@ import { TemplatedResult } from '../mail/mail.service'
 
 // Failed OTP submissions allowed against a single password reset record.
 const MAX_PASSWORD_RESET_ATTEMPTS = 5
+const DAY_MS = 24 * 60 * 60 * 1000
 
 // Verification emails per day, per address and across all addresses.
 const MAX_VERIFICATION_EMAILS_PER_ADDRESS = 5
 const MAX_VERIFICATION_EMAILS_PER_USER = 8
+
+// The app an app connection key was made for, as GET /auth/api-keys shows it
+export type ConnectionKeyApp = {
+  name: string
+  confirmed: boolean
+  kind: string
+  returnHost: string
+  isZapier: boolean
+}
 
 export const API_KEY_PREFIX = 'txb_'
 const API_KEY_BODY_LENGTH = 32
@@ -105,6 +124,8 @@ export class AuthService {
     @InjectModel(EmailHistory.name)
     private emailHistoryModel: Model<EmailHistoryDocument>,
     @InjectModel(Device.name) private deviceModel: Model<DeviceDocument>,
+    @InjectModel(AppConnection.name)
+    private appConnectionModel: Model<AppConnectionDocument>,
   ) {}
 
   async login(userData: any, requestContext?: RequestContext) {
@@ -448,7 +469,7 @@ export class AuthService {
     })
     await passwordReset.save()
 
-    const resetUrl = `${process.env.FRONTEND_URL || 'https://textbee.dev'}/reset-password?email=${encodeURIComponent(user.email)}&otp=${otp}`
+    const resetUrl = `${appPublicUrl()}/reset-password?email=${encodeURIComponent(user.email)}&otp=${otp}`
 
     await this.mailService.sendTemplated({
       key: 'T2',
@@ -641,7 +662,7 @@ export class AuthService {
       ...(source && { source }),
     }).save()
 
-    return `${process.env.FRONTEND_URL || 'https://textbee.dev'}/verify-email?userId=${user._id}&verificationCode=${verificationCode}`
+    return `${appPublicUrl()}/verify-email?userId=${user._id}&verificationCode=${verificationCode}`
   }
 
   async verifyEmail({ userId, verificationCode }) {
@@ -760,6 +781,29 @@ export class AuthService {
     return { apiKey, id: created._id as Types.ObjectId }
   }
 
+  /**
+   * Makes the key for one AI app the user allowed. It works only on the
+   * routes in key-scope.ts and is not an account milestone.
+   */
+  async createAppConnectionKey(
+    userId: Types.ObjectId,
+    appConnectionId: Types.ObjectId,
+    name: string,
+  ): Promise<{ apiKey: string; id: Types.ObjectId }> {
+    const apiKey = this.generateApiKeyString()
+    const created = await this.apiKeyModel.create({
+      apiKey: apiKey.substr(0, 17) + '*'.repeat(18),
+      keyTail: keyTailOf(apiKey),
+      name,
+      hashedApiKey: await bcrypt.hash(apiKey, 10),
+      hashedApiKeySha256: this.sha256(apiKey),
+      user: userId,
+      source: APP_CONNECTION_KEY_SOURCE,
+      appConnection: appConnectionId,
+    })
+    return { apiKey, id: created._id as Types.ObjectId }
+  }
+
   // Live keys made before the kept one; two keys made in the same
   // millisecond are ordered by id. A newer key belongs to a later connect,
   // which does its own cleanup, so it is never revoked here.
@@ -780,14 +824,70 @@ export class AuthService {
     }
   }
 
-  /** Revokes the device's sign-in keys made before keepId. */
-  async revokeOtherSignInKeys(deviceId: Types.ObjectId, keepId: Types.ObjectId): Promise<void> {
+  /**
+   * Revokes the device's sign-in keys made before keepId, all with the same
+   * revokedAt, so a takeover can find the keys this call revoked.
+   */
+  async revokeOtherSignInKeys(
+    deviceId: Types.ObjectId,
+    keepId: Types.ObjectId,
+    revokedAt = new Date(),
+  ): Promise<void> {
     const older = await this.liveOlderThan(keepId)
     if (!older) return
     await this.apiKeyModel.updateMany(
       { source: DEVICE_LINK_KEY_SOURCE, linkedDevice: deviceId, ...older },
-      { $set: { revokedAt: new Date() } },
+      { $set: { revokedAt } },
     )
+  }
+
+  /** The device's sign-in keys revoked at exactly that time, with their sign-in requests. */
+  async signInKeysRevokedAt(
+    deviceId: Types.ObjectId,
+    revokedAt: Date,
+  ): Promise<{ _id: Types.ObjectId; deviceLink?: Types.ObjectId }[]> {
+    return this.apiKeyModel
+      .find({ source: DEVICE_LINK_KEY_SOURCE, linkedDevice: deviceId, revokedAt }, '_id deviceLink')
+      .lean()
+  }
+
+  /** Marks keys revoked at revokedAt as revoked by a takeover: they serve as a replaced install. */
+  async markReplacedSignInKeys(keyIds: Types.ObjectId[], revokedAt: Date): Promise<void> {
+    if (keyIds.length === 0) return
+    await this.apiKeyModel.updateMany(
+      { _id: { $in: keyIds }, source: DEVICE_LINK_KEY_SOURCE, revokedAt },
+      { $set: { revokedFor: REPLACED_INSTALL_REVOKE } },
+    )
+  }
+
+  /** Ends the replaced-install serving of one key; it then gets 401 like any revoked key. */
+  async clearReplacedMark(apiKeyId: Types.ObjectId): Promise<void> {
+    await this.apiKeyModel.updateOne(
+      { _id: apiKeyId, revokedFor: REPLACED_INSTALL_REVOKE },
+      { $unset: { revokedFor: 1 } },
+    )
+  }
+
+  /**
+   * True while a key revoked by a takeover still serves: its device is on
+   * the key's user and the serving time since the takeover is not over.
+   */
+  async replacedKeyServes(apiKey: {
+    user?: unknown
+    linkedDevice?: unknown
+    revokedAt?: Date | null
+  }): Promise<boolean> {
+    if (!apiKey?.user || !apiKey.revokedAt) return false
+    if (!Types.ObjectId.isValid(String(apiKey.linkedDevice))) return false
+    const device = await this.deviceModel
+      .findOne(
+        { _id: new Types.ObjectId(String(apiKey.linkedDevice)), user: apiKey.user },
+        'configOverrides',
+      )
+      .lean()
+    if (!device) return false
+    const days = resolveSetting('replacedKeyServeDays', device.configOverrides) as number
+    return Date.now() - new Date(apiKey.revokedAt).getTime() < days * DAY_MS
   }
 
   /** Revokes every sign-in key of the device. */
@@ -800,6 +900,26 @@ export class AuthService {
       },
       { $set: { revokedAt: new Date() } },
     )
+  }
+
+  /** Revokes the live keys that these app connections made before keepId. Returns how many. */
+  async revokeOlderAppConnectionKeys(
+    userId: Types.ObjectId,
+    appConnectionIds: Types.ObjectId[],
+    keepId: Types.ObjectId,
+  ): Promise<number> {
+    const older = await this.liveOlderThan(keepId)
+    if (!older || appConnectionIds.length === 0) return 0
+    const result = await this.apiKeyModel.updateMany(
+      {
+        user: userId,
+        source: APP_CONNECTION_KEY_SOURCE,
+        appConnection: { $in: appConnectionIds },
+        ...older,
+      },
+      { $set: { revokedAt: new Date() } },
+    )
+    return result.modifiedCount ?? 0
   }
 
   /** Revokes the live keys of a sign-in request made before keepId. */
@@ -881,7 +1001,11 @@ export class AuthService {
    * migration fall back to bcrypt once, then backfill themselves. The
    * fallback runs only for a key that starts like a stored legacy key.
    */
-  async verifyApiKey(apiKeyString: string): Promise<ApiKeyDocument | null> {
+  // allowReplaced: also return a sign-in key revoked by a takeover; it keeps revokedAt
+  async verifyApiKey(
+    apiKeyString: string,
+    { allowReplaced = false }: { allowReplaced?: boolean } = {},
+  ): Promise<ApiKeyDocument | null> {
     if (!apiKeyString || typeof apiKeyString !== 'string') {
       return null
     }
@@ -890,7 +1014,14 @@ export class AuthService {
     const byHash = await this.apiKeyModel.findOne({ hashedApiKeySha256 })
     if (byHash) {
       // A hash match identifies the key outright, so a revoked hit is final.
-      if (byHash.revokedAt) return null
+      if (byHash.revokedAt) {
+        const replaced =
+          allowReplaced &&
+          byHash.revokedFor === REPLACED_INSTALL_REVOKE &&
+          byHash.source === DEVICE_LINK_KEY_SOURCE &&
+          !!byHash.linkedDevice
+        return replaced ? byHash : null
+      }
       this.backfillKeyTail(byHash, apiKeyString)
       return byHash
     }
@@ -970,18 +1101,23 @@ export class AuthService {
       }
     }
 
-    // Never ship credential digests, or the sign-in request a key came from, to the client.
-    return this.apiKeyModel.find(filter, '-hashedApiKey -hashedApiKeySha256 -deviceLink', {
+    // Never ship credential digests, or the request a key came from, to the client.
+    return this.apiKeyModel.find(filter, '-hashedApiKey -hashedApiKeySha256 -deviceLink -appConnection -revokedFor', {
       sort: { createdAt: -1 },
     })
   }
 
   // Each active key also lists the devices that use it and reported in the
-  // last 7 days. A phone sign-in key also names its own device.
+  // last 7 days. A phone sign-in key also names its own device, and an app
+  // connection key names its app.
   async getUserApiKeysWithDevices(currentUser: User, statusParam?: string) {
     const apiKeys = await this.getUserApiKeys(currentUser, statusParam)
     const linked = await this.signInKeyDevices(currentUser, apiKeys)
+    const apps = await this.connectionKeyApps(currentUser, apiKeys)
     const withLinked = (apiKey: ApiKeyDocument, json?: Record<string, unknown>) => {
+      if (apiKey.source === APP_CONNECTION_KEY_SOURCE) {
+        return { ...(json ?? apiKey.toJSON()), app: apps.get(String(apiKey._id)) ?? null }
+      }
       if (apiKey.source !== DEVICE_LINK_KEY_SOURCE) return json ?? apiKey
       const device = linked.get(String(apiKey.linkedDevice))
       return {
@@ -1048,6 +1184,32 @@ export class AuthService {
       )
       .lean()
     return new Map(devices.map((device) => [String(device._id), device]))
+  }
+
+  // The app of each of the account's app connection keys, by key id
+  private async connectionKeyApps(currentUser: User, apiKeys: ApiKeyDocument[]) {
+    const ids = apiKeys
+      .filter((apiKey) => apiKey.source === APP_CONNECTION_KEY_SOURCE)
+      .map((apiKey) => apiKey._id)
+    if (ids.length === 0) return new Map<string, ConnectionKeyApp>()
+    const connections = await this.appConnectionModel
+      .find(
+        { user: currentUser._id, apiKey: { $in: ids } },
+        'apiKey appName nameConfirmed kind returnHost clientKey',
+      )
+      .lean()
+    return new Map<string, ConnectionKeyApp>(
+      connections.map((connection) => [
+        String(connection.apiKey),
+        {
+          name: connection.appName,
+          confirmed: connection.nameConfirmed === true,
+          kind: connection.kind,
+          returnHost: connection.returnHost,
+          isZapier: connection.clientKey === ZAPIER_CLIENT_KEY,
+        },
+      ]),
+    )
   }
 
   /** The ids among apiKeyIds that are keys of this user and not revoked. */
@@ -1167,9 +1329,12 @@ export class AuthService {
       )
     }
     apiKey.revokedAt = new Date()
+    // The account's own revoke ends a key revoked by a takeover too
+    apiKey.revokedFor = undefined
     await apiKey.save()
     if (apiKey.source === DEVICE_LINK_KEY_SOURCE) {
-      await this.lowerPhoneIdSource(apiKey.linkedDevice)
+      // Only while the device still names this key: a takeover moved it to another key
+      await this.lowerPhoneIdSource(apiKey.linkedDevice, apiKey._id)
     }
 
     // Only revoking changes the live key count. Deleting one requires it to be

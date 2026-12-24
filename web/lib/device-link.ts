@@ -4,10 +4,14 @@
 import { useSyncExternalStore } from 'react'
 import { Routes } from '@/config/routes'
 import { safeRedirect } from '@/lib/auth-redirect'
-import { cleanDeviceId, isLinkDeviceAddress, isLinkDevicePath } from '@/lib/device-link-params'
+import {
+  cleanDeviceId,
+  isSignInReturnAddress,
+  isSignInReturnPath,
+} from '@/lib/device-link-params'
 
 // The proxy needs these without React, so they live in device-link-params
-export { isLinkDeviceAddress, isLinkDevicePath }
+export { isSignInReturnAddress, isSignInReturnPath }
 
 const LINK_DEVICE_PATH = Routes.linkDevice
 
@@ -106,24 +110,24 @@ export function takeTypedCode(): string | null {
   }
 }
 
-// Set once this document has shown such an address. Third-party scripts never
+// Set once this document has shown a sign-in return address. Third-party scripts never
 // leave a document, so after a soft navigation away they would still see the
 // address change; the gate stays shut for the rest of the document.
-let linkAddressSeen = false
+let signInAddressSeen = false
 
 /**
- * True when this document has shown a link page address, or a login or
- * sign-up address that returns to it. Sticky in the browser; on the server
- * only the current address counts.
+ * True when this document has shown a sign-in return page address (device
+ * link or app connect), or a login or sign-up address that returns to one.
+ * Sticky in the browser; on the server only the current address counts.
  */
-export function seenLinkDeviceAddress(
+export function seenSignInReturnAddress(
   pathname: string | null | undefined,
   search: string | null | undefined
 ): boolean {
-  const now = isLinkDeviceAddress(pathname, search)
+  const now = isSignInReturnAddress(pathname, search)
   if (typeof window === 'undefined') return now
-  if (now) linkAddressSeen = true
-  return linkAddressSeen
+  if (now) signInAddressSeen = true
+  return signInAddressSeen
 }
 
 /** A fresh page load in this tab, so the page arrives with its own headers. */
@@ -132,12 +136,13 @@ export function loadPage(path: string): void {
 }
 
 /**
- * The link page path to come back to, on this site: the given path when it is
- * a same-site path to the link page, otherwise the bare link page.
+ * The page to come back to after a sign-out, on this site: the given path
+ * when it is a same-site path to a sign-in return page (device link or app
+ * connect), otherwise the bare link page.
  */
 export function linkPageReturnPath(path: string, origin: string): string {
   const safe = safeRedirect(path, origin)
-  return safe && isLinkDevicePath(safe) ? safe : LINK_DEVICE_PATH
+  return safe && isSignInReturnPath(safe) ? safe : LINK_DEVICE_PATH
 }
 
 /**
@@ -192,6 +197,14 @@ export function serverTab(value: unknown): AddDeviceTab {
   return value === 'key' ? 'key' : 'code'
 }
 
+/**
+ * Whether to offer phone sign-in. Only a clear "off" from the server hides it:
+ * a missing, slow or failed answer never brings back the API key only screens.
+ */
+export function signInOffered(settings: { enabled: boolean } | undefined): boolean {
+  return settings?.enabled !== false
+}
+
 function readTabMemory(): { tab: AddDeviceTab; defaultTab: AddDeviceTab } | null {
   try {
     const raw = window.localStorage.getItem(TAB_KEY)
@@ -208,9 +221,13 @@ function readTabMemory(): { tab: AddDeviceTab; defaultTab: AddDeviceTab } | null
   }
 }
 
-/** The tab the dialog opens on: the stored tab while the server's choice is unchanged. */
-export function firstTab(serverDefault: AddDeviceTab): AddDeviceTab {
+/**
+ * The tab the dialog opens on: the stored tab while the server's choice is
+ * unchanged. With no server choice yet, the stored tab, else the code tab.
+ */
+export function firstTab(serverDefault: AddDeviceTab | undefined): AddDeviceTab {
   const stored = readTabMemory()
+  if (!serverDefault) return stored?.tab ?? 'code'
   return stored && stored.defaultTab === serverDefault ? stored.tab : serverDefault
 }
 
@@ -225,8 +242,12 @@ export function forgetStaleTab(serverDefault: AddDeviceTab): void {
   }
 }
 
-/** Keeps a tab the user picked by hand, with the server's choice of that moment. */
-export function rememberTab(tab: AddDeviceTab, serverDefault: AddDeviceTab): void {
+/**
+ * Keeps a tab the user picked by hand, with the server's choice of that
+ * moment. Stores nothing while that choice is not known.
+ */
+export function rememberTab(tab: AddDeviceTab, serverDefault: AddDeviceTab | undefined): void {
+  if (!serverDefault) return
   try {
     window.localStorage.setItem(
       TAB_KEY,

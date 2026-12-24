@@ -1,8 +1,6 @@
 package com.vernu.sms.ui.settings
 
 import android.Manifest
-import android.content.Intent
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -81,7 +79,7 @@ fun DeviceHealthScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) viewModel.refresh()
+            if (event == Lifecycle.Event.ON_RESUME) viewModel.resumed()
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -155,13 +153,10 @@ fun DeviceHealthScreen(
                                     else request(missing.toTypedArray())
                                 }
                             }
-                            HealthAction.OPEN_BATTERY_SETTINGS -> try {
-                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                            } catch (e: Exception) {
-                                openAppSettings()
-                            }
+                            HealthAction.OPEN_BATTERY_SETTINGS -> SmsPermissionHelp.openBatterySettings(context)
                             HealthAction.TOGGLE_STICKY -> viewModel.setStickyNotification(true)
                             HealthAction.OPEN_APP_SETTINGS -> openAppSettings()
+                            HealthAction.OPEN_BRAND_BATTERY -> SmsPermissionHelp.openBrandBattery(context)
                             HealthAction.SEND_HEARTBEAT -> viewModel.sendHeartbeatNow()
                             HealthAction.ADD_API_KEY -> context.startActivity(OnboardingActivity.addApiKeyIntent(context))
                             HealthAction.NONE -> Unit

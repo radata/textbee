@@ -72,6 +72,9 @@ export const handlers = [
       failedAt: null,
     })
   ),
+  http.get(url(ApiEndpoints.gateway.messageTemplates()), () =>
+    raw({ data: [], meta: { page: 1, limit: 100, total: 0, totalPages: 0 } })
+  ),
   http.get(url(ApiEndpoints.gateway.getWebhooks()), () =>
     dataEnvelope(mockWebhooks)
   ),

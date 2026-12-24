@@ -1,6 +1,6 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
-import { screen, waitFor } from '@testing-library/react'
+import { act, cleanup, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { makeTestQueryClient, renderWithProviders } from '@/test/render'
@@ -16,7 +16,9 @@ import { queryKeys } from '@/lib/api'
 import { NotificationProvider } from './notification-provider'
 import { NotificationTileStack } from './notification-tile-stack'
 import { NotificationModalHost } from './notification-modal-host'
-import { migrationMarkerKey } from './dismissal-migration'
+import { closedModalsKey } from './closed-modals'
+import { carriedKey, pendingDismissals } from './dismissal-migration'
+import { ENGINE_MARKER_KEY } from './engine-marker'
 
 const API = process.env.NEXT_PUBLIC_API_BASE_URL ?? ''
 const feedUrl = `${API}${ApiEndpoints.notifications.feed()}`
@@ -64,9 +66,97 @@ beforeEach(() => {
   window.localStorage.clear()
   window.sessionStorage.clear()
   toastSpy.mockClear()
+  // This browser had the engine last time, so it waits for the feed.
+  window.localStorage.setItem(ENGINE_MARKER_KEY, '1')
+})
+
+describe('a browser that never had the engine', () => {
+  beforeEach(() => window.localStorage.removeItem(ENGINE_MARKER_KEY))
+
+  const renderBoth = () =>
+    renderWithProviders(
+      <NotificationProvider>
+        <NotificationTileStack />
+        <NotificationModalHost />
+      </NotificationProvider>,
+      { queryClient: retryingQueryClient() },
+    )
+
+  it('shows the built-in messages at once while the feed hangs', () => {
+    server.use(http.get(feedUrl, () => new Promise(() => undefined)))
+    renderBoth()
+
+    // Synchronous on purpose: no waiting for any answer.
+    expect(screen.getByTestId('legacy-stack')).toBeInTheDocument()
+  })
+
+  it('keeps the same built-in messages mounted when the engine is off', async () => {
+    let answered = false
+    server.use(
+      http.get(feedUrl, () => {
+        answered = true
+        return HttpResponse.json(mockNotificationFeedDisabled)
+      }),
+    )
+    renderBoth()
+    const first = screen.getByTestId('legacy-stack')
+    await waitFor(() => expect(answered).toBe(true))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    expect(screen.getByTestId('legacy-stack')).toBe(first)
+    expect(window.localStorage.getItem(ENGINE_MARKER_KEY)).toBeNull()
+  })
+
+  it('moves to the engine when the feed turns it on, and remembers that', async () => {
+    renderStack()
+
+    expect(await screen.findByText('Upgrade to Pro')).toBeInTheDocument()
+    expect(screen.queryByTestId('legacy-stack')).not.toBeInTheDocument()
+    expect(window.localStorage.getItem(ENGINE_MARKER_KEY)).toBe('1')
+  })
 })
 
 describe('which implementation mounts', () => {
+  it('keeps the built-in messages while a failed feed is asked again', async () => {
+    let calls = 0
+    server.use(
+      http.get(feedUrl, () => {
+        calls += 1
+        return calls === 1 ? HttpResponse.error() : new Promise(() => undefined)
+      }),
+    )
+    const queryClient = makeTestQueryClient()
+    renderStack(queryClient)
+    await screen.findByTestId('legacy-stack')
+
+    void queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed(mockUser.id) })
+    await waitFor(() => expect(calls).toBe(2))
+
+    expect(screen.getByTestId('legacy-stack')).toBeInTheDocument()
+  })
+
+  it('shows the built-in messages when the browser blocks storage', () => {
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('blocked')
+    })
+    server.use(http.get(feedUrl, () => new Promise(() => undefined)))
+    renderStack()
+
+    expect(screen.getByTestId('legacy-stack')).toBeInTheDocument()
+    read.mockRestore()
+  })
+
+  it('forgets the engine once the flag is off', async () => {
+    server.use(
+      http.get(feedUrl, () => HttpResponse.json(mockNotificationFeedDisabled)),
+    )
+    renderStack()
+
+    await waitFor(() =>
+      expect(window.localStorage.getItem(ENGINE_MARKER_KEY)).toBeNull(),
+    )
+  })
+
   it('renders the engine and not the legacy stack when the flag is on', async () => {
     renderStack()
 
@@ -125,11 +215,11 @@ describe('which implementation mounts', () => {
     )
     await screen.findByText('Upgrade to Pro')
 
-    await queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed })
+    await queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed(mockUser.id) })
     await waitFor(
       () =>
         expect(
-          queryClient.getQueryState(queryKeys.notificationFeed)?.status,
+          queryClient.getQueryState(queryKeys.notificationFeed(mockUser.id))?.status,
         ).toBe('error'),
       { timeout: 5000 },
     )
@@ -182,13 +272,13 @@ describe('which implementation mounts', () => {
 
     const { container } = renderStack()
 
-    // The empty live region stays mounted with no spacing, so the first tiles
+    // The empty live region stays mounted, so the first tiles
     // that arrive are announced.
     await waitFor(() =>
       expect(container.querySelector('[aria-live="polite"]')).not.toBeNull(),
     )
     const region = container.querySelector('[aria-live="polite"]')!
-    expect(region.getAttribute('class')).toBeNull()
+    expect(region.getAttribute('class')).toContain('pt-3')
     expect(screen.queryByTestId('legacy-stack')).not.toBeInTheDocument()
     expect(container.textContent).toBe('')
   })
@@ -218,7 +308,7 @@ describe('which implementation mounts', () => {
     )
     const region = container.querySelector('[aria-live="polite"]')
 
-    await queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed })
+    await queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed(mockUser.id) })
 
     const title = await screen.findByText('Upgrade to Pro')
     expect(title.closest('[aria-live="polite"]')).toBe(region)
@@ -253,7 +343,7 @@ describe('the tile itself', () => {
       </NotificationProvider>,
     )
 
-    await waitFor(() => expect(seen.length).toBe(1))
+    await waitFor(() => expect(seen.length).toBe(1), { timeout: 2500 })
   })
 
   it('posts a dismissal when the close control is used', async () => {
@@ -394,51 +484,63 @@ describe('how the slot announces itself', () => {
   })
 })
 
-describe('impressions', () => {
-  it('retries an impression whose post failed on the next mount', async () => {
+describe('a view whose post failed', () => {
+  afterEach(() => vi.useRealTimers())
+
+  const failFirst = (failures: number) => {
     const attempts: string[] = []
-    let failing = true
     server.use(
       http.post(eventsUrl, async ({ request }) => {
         const body = (await request.json()) as any
         for (const e of body.events) {
           if (e.type === 'impression') attempts.push(e.notificationId)
         }
-        return failing
+        return attempts.length <= failures
           ? HttpResponse.error()
           : HttpResponse.json({ recorded: 1 })
       }),
     )
-    const Harness = ({ show }: { show: boolean }) => (
-      <NotificationProvider>
-        {show ? <NotificationTileStack /> : null}
-      </NotificationProvider>
-    )
-
-    const queryClient = makeTestQueryClient()
-    const { rerender } = renderWithProviders(<Harness show />, { queryClient })
+    return attempts
+  }
+  const load = async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout'],
+      shouldAdvanceTime: true,
+    })
+    renderStack()
     await screen.findByText('Upgrade to Pro')
-    await waitFor(() => expect(attempts).toHaveLength(1))
-    // The request may still be in flight; wait for the mutation to fail.
-    await waitFor(() =>
-      expect(
-        queryClient
-          .getMutationCache()
-          .getAll()
-          .some((m) => m.state.status === 'error'),
-      ).toBe(true),
-    )
+  }
+  // In steps, so that a request can finish before the next wait starts.
+  const pass = async (seconds: number) => {
+    for (let i = 0; i < seconds; i += 1) {
+      await act(() => vi.advanceTimersByTimeAsync(1000))
+      await act(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    }
+  }
 
-    failing = false
-    rerender(<Harness show={false} />)
-    rerender(<Harness show />)
+  it('is sent again while the notice stays on screen, and counts once', async () => {
+    const attempts = failFirst(1)
+    await load()
+    await pass(2)
+    expect(attempts).toHaveLength(1)
+    await pass(4)
+    expect(attempts).toHaveLength(2)
+    await pass(60)
+    expect(attempts).toHaveLength(2)
+  })
 
-    await waitFor(() => expect(attempts).toHaveLength(2))
+  it('is given up after three times', async () => {
+    const attempts = failFirst(Infinity)
+    await load()
+    await pass(90)
+    expect(attempts).toHaveLength(3)
   })
 })
 
 describe('carrying over dismissals already made in this browser', () => {
-  const MARKER = migrationMarkerKey(mockUser.id)
+  const CARRIED = carriedKey(mockUser.id)
+  const carried = () =>
+    JSON.parse(window.localStorage.getItem(CARRIED) ?? '{}')
   const RECORD_A = '6700000000000000000000b1'
   const RECORD_B = '6700000000000000000000b2'
 
@@ -461,7 +563,7 @@ describe('carrying over dismissals already made in this browser', () => {
     return { posted, handler }
   }
 
-  it("carries '1' and 'true' over as a year-long migration dismissal", async () => {
+  it("carries '1' and 'true' over as a dismissal for good", async () => {
     window.localStorage.setItem('discord_banner_dismissed', '1')
     window.localStorage.setItem('survey_modal_has_submitted', 'true')
     const { posted, handler } = recordDismissals()
@@ -476,11 +578,16 @@ describe('carrying over dismissals already made in this browser', () => {
     renderStack()
     await screen.findByText('Upgrade to Pro')
 
-    await waitFor(() => expect(window.localStorage.getItem(MARKER)).toBe('1'))
+    await waitFor(() =>
+      expect(carried()).toEqual({
+        [RECORD_A]: { discord_banner_dismissed: '1' },
+        [RECORD_B]: { survey_modal_has_submitted: 'true' },
+      }),
+    )
     expect(posted).toEqual(
       expect.arrayContaining([
-        { id: RECORD_A, body: { snoozeHours: 8760, source: 'migration' } },
-        { id: RECORD_B, body: { snoozeHours: 8760, source: 'migration' } },
+        { id: RECORD_A, body: { source: 'migration' } },
+        { id: RECORD_B, body: { source: 'migration' } },
       ]),
     )
     expect(posted).toHaveLength(2)
@@ -507,7 +614,21 @@ describe('carrying over dismissals already made in this browser', () => {
     expect(posted[0].body).toEqual({ snoozeHours: 6, source: 'migration' })
   })
 
-  it('skips past timestamps and other values, then marks itself done', async () => {
+  it.each([
+    ['a', 'b'],
+    ['b', 'a'],
+  ])('closes for good when one key has a time and one has none: %s, %s', (...keys) => {
+    window.localStorage.setItem('a', String(Date.now() + 60 * 60 * 1000))
+    window.localStorage.setItem('b', 'true')
+    const [pending] = pendingDismissals(
+      mockUser.id,
+      keys.map((storageKey) => ({ storageKey, notificationId: RECORD_A })),
+    )
+    expect(pending.snoozeHours).toBeUndefined()
+    expect(Object.keys(pending.stored).sort()).toEqual(['a', 'b'])
+  })
+
+  it('skips past timestamps and other values, and marks nothing', async () => {
     window.localStorage.setItem(
       'update_app_prompt_snooze_until',
       String(Date.now() - 1000),
@@ -529,24 +650,67 @@ describe('carrying over dismissals already made in this browser', () => {
     renderStack()
     await screen.findByText('Upgrade to Pro')
 
-    await waitFor(() => expect(window.localStorage.getItem(MARKER)).toBe('1'))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(carried()).toEqual({})
     expect(posted).toHaveLength(0)
   })
 
-  it('sets no marker when the list is empty', async () => {
+  it('carries a key over that is set after an earlier visit', async () => {
+    const migrations = [
+      { storageKey: 'discord_banner_dismissed', notificationId: RECORD_A },
+      { storageKey: 'discord_modal_has_joined', notificationId: RECORD_A },
+    ]
     window.localStorage.setItem('discord_banner_dismissed', '1')
     const { posted, handler } = recordDismissals()
-    server.use(withMigrations([]), handler)
+    server.use(withMigrations(migrations), handler)
 
+    const first = renderStack()
+    await waitFor(() =>
+      expect(carried()).toEqual({
+        [RECORD_A]: { discord_banner_dismissed: '1' },
+      }),
+    )
+    first.unmount()
     renderStack()
     await screen.findByText('Upgrade to Pro')
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(posted).toHaveLength(1)
+    cleanup()
 
-    expect(window.localStorage.getItem(MARKER)).toBeNull()
-    expect(posted).toHaveLength(0)
+    window.localStorage.setItem('discord_modal_has_joined', 'true')
+    renderStack()
+    await waitFor(() => expect(posted).toHaveLength(2))
+    await waitFor(() =>
+      expect(carried()).toEqual({
+        [RECORD_A]: {
+          discord_banner_dismissed: '1',
+          discord_modal_has_joined: 'true',
+        },
+      }),
+    )
   })
 
-  it('keeps the marker unset when any post fails, so it runs again', async () => {
+  it('sends one dismissal for a notice with several keys', async () => {
+    window.localStorage.setItem('discord_banner_dismissed', '1')
+    window.localStorage.setItem('discord_modal_has_joined', 'true')
+    const { posted, handler } = recordDismissals()
+    server.use(
+      withMigrations([
+        { storageKey: 'discord_banner_dismissed', notificationId: RECORD_A },
+        { storageKey: 'discord_modal_has_joined', notificationId: RECORD_A },
+        { storageKey: 'discord_modal_has_joined', notificationId: RECORD_B },
+      ]),
+      handler,
+    )
+
+    renderStack()
+
+    await waitFor(() =>
+      expect(Object.keys(carried())).toEqual([RECORD_A, RECORD_B]),
+    )
+    expect(posted.map((p) => p.id).sort()).toEqual([RECORD_A, RECORD_B])
+  })
+
+  it('marks only what was saved, so a failed post runs again', async () => {
     window.localStorage.setItem('discord_banner_dismissed', '1')
     window.localStorage.setItem('survey_modal_has_submitted', 'true')
     const { posted, handler } = recordDismissals((id) => id === RECORD_B)
@@ -561,9 +725,12 @@ describe('carrying over dismissals already made in this browser', () => {
     renderStack()
     await screen.findByText('Upgrade to Pro')
 
-    await waitFor(() => expect(posted).toHaveLength(2))
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    expect(window.localStorage.getItem(MARKER)).toBeNull()
+    await waitFor(() =>
+      expect(carried()).toEqual({
+        [RECORD_A]: { discord_banner_dismissed: '1' },
+      }),
+    )
+    expect(posted).toHaveLength(2)
   })
 
   it('leaves the legacy keys in place, so a rollback still honours them', async () => {
@@ -578,14 +745,21 @@ describe('carrying over dismissals already made in this browser', () => {
 
     renderStack()
     await screen.findByText('Upgrade to Pro')
-    await waitFor(() => expect(window.localStorage.getItem(MARKER)).toBe('1'))
+    await waitFor(() => expect(carried()).toHaveProperty(RECORD_A))
 
     expect(window.localStorage.getItem('discord_banner_dismissed')).toBe('1')
   })
 
-  it('ignores the old global marker and runs per user', async () => {
+  it('ignores the markers of earlier versions and of other accounts', async () => {
     window.localStorage.setItem('textbee.notifications.migrated', '1')
-    window.localStorage.setItem(migrationMarkerKey('someone-else'), '1')
+    window.localStorage.setItem(
+      `textbee.notifications.migrated.${mockUser.id}`,
+      '1',
+    )
+    window.localStorage.setItem(
+      carriedKey('someone-else'),
+      JSON.stringify({ [RECORD_A]: { discord_banner_dismissed: '1' } }),
+    )
     window.localStorage.setItem('discord_banner_dismissed', '1')
     const { posted, handler } = recordDismissals()
     server.use(
@@ -596,28 +770,9 @@ describe('carrying over dismissals already made in this browser', () => {
     )
 
     renderStack()
-    await screen.findByText('Upgrade to Pro')
 
-    await waitFor(() => expect(posted).toHaveLength(1))
-    await waitFor(() => expect(window.localStorage.getItem(MARKER)).toBe('1'))
-  })
-
-  it('does nothing once this user is marked done', async () => {
-    window.localStorage.setItem(MARKER, '1')
-    window.localStorage.setItem('discord_banner_dismissed', '1')
-    const { posted, handler } = recordDismissals()
-    server.use(
-      withMigrations([
-        { storageKey: 'discord_banner_dismissed', notificationId: RECORD_A },
-      ]),
-      handler,
-    )
-
-    renderStack()
-    await screen.findByText('Upgrade to Pro')
-    await new Promise((resolve) => setTimeout(resolve, 50))
-
-    expect(posted).toHaveLength(0)
+    await waitFor(() => expect(carried()).toHaveProperty(RECORD_A))
+    expect(posted).toHaveLength(1)
   })
 })
 
@@ -667,8 +822,8 @@ describe('dialogs', () => {
 
   it('keeps a closed dialog closed after a reload in the same tab', async () => {
     window.sessionStorage.setItem(
-      `textbee.notifications.modalClosed.${mockUser.id}`,
-      JSON.stringify([first.id]),
+      closedModalsKey(mockUser.id),
+      JSON.stringify({ [first.id]: Date.now() }),
     )
     server.use(
       http.get(feedUrl, () =>
@@ -688,8 +843,8 @@ describe('dialogs', () => {
 
   it('ignores dialogs another user closed in this tab', async () => {
     window.sessionStorage.setItem(
-      'textbee.notifications.modalClosed.someone-else',
-      JSON.stringify([first.id]),
+      closedModalsKey('someone-else'),
+      JSON.stringify({ [first.id]: Date.now() }),
     )
     server.use(
       http.get(feedUrl, () =>
@@ -715,7 +870,7 @@ describe('dialogs', () => {
         HttpResponse.json({ ...mockNotificationFeed, notifications: [fixed] }),
       ),
     )
-    const key = `textbee.notifications.modalClosed.${mockUser.id}`
+    const key = closedModalsKey(mockUser.id)
 
     renderWithProviders(
       <NotificationProvider>
@@ -746,16 +901,14 @@ describe('dialogs', () => {
 
     expect(
       JSON.parse(
-        window.sessionStorage.getItem(
-          `textbee.notifications.modalClosed.${mockUser.id}`,
-        ) ?? '[]',
+        window.sessionStorage.getItem(closedModalsKey(mockUser.id)) ?? '{}',
       ),
-    ).toEqual([first.id])
+    ).toEqual({ [first.id]: expect.any(Number) })
   })
 })
 
 describe('holding back what this browser already cleared', () => {
-  const MARKER = migrationMarkerKey(mockUser.id)
+  const CARRIED = carriedKey(mockUser.id)
   const tile = mockNotificationFeed.notifications[0]
   const dialog = {
     ...tile,
@@ -807,7 +960,9 @@ describe('holding back what this browser already cleared', () => {
     expect(screen.queryByText('Upgrade to Pro')).not.toBeInTheDocument()
 
     release?.()
-    await waitFor(() => expect(window.localStorage.getItem(MARKER)).toBe('1'))
+    await waitFor(() =>
+      expect(window.localStorage.getItem(CARRIED)).toContain(tile.id),
+    )
     expect(feedCalls).toBeGreaterThan(1)
     expect(screen.queryByText('Upgrade to Pro')).not.toBeInTheDocument()
     expect(screen.getByText('Other tile')).toBeInTheDocument()
@@ -895,8 +1050,11 @@ describe('holding back what this browser already cleared', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
-  it('lets server state decide once the marker is set', async () => {
-    window.localStorage.setItem(MARKER, '1')
+  it('lets server state decide about what was carried over', async () => {
+    window.localStorage.setItem(
+      CARRIED,
+      JSON.stringify({ [tile.id]: { discord_banner_dismissed: '1' } }),
+    )
     window.localStorage.setItem('discord_banner_dismissed', '1')
     server.use(
       http.get(feedUrl, () =>
@@ -935,7 +1093,7 @@ describe('holding back what this browser already cleared', () => {
     // The server still serves it after the refetch, so it is shown.
     expect(await screen.findByText('Upgrade to Pro')).toBeInTheDocument()
     expect(feedCalls).toBeGreaterThan(1)
-    expect(window.localStorage.getItem(MARKER)).toBe('1')
+    expect(window.localStorage.getItem(CARRIED)).toContain(tile.id)
   })
 })
 
@@ -966,7 +1124,7 @@ describe('review follow-ups', () => {
     const { container } = renderStack()
     const region = container.querySelector('[aria-live="polite"]')
     expect(region).not.toBeNull()
-    expect(region!.getAttribute('class')).toBeNull()
+    expect(region!.getAttribute('class')).toContain('pt-3')
     expect(container.textContent).toBe('')
 
     release?.()
@@ -1005,10 +1163,10 @@ describe('review follow-ups', () => {
     )
 
     // The server still serves it while the post is in flight.
-    await queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed })
+    await queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed(mockUser.id) })
     expect(
       queryClient
-        .getQueryData<any>(queryKeys.notificationFeed)
+        .getQueryData<any>(queryKeys.notificationFeed(mockUser.id))
         .notifications.some((n: any) => n.id === tile.id),
     ).toBe(true)
     expect(screen.queryByText('Upgrade to Pro')).not.toBeInTheDocument()
@@ -1061,7 +1219,7 @@ describe('review follow-ups', () => {
   })
 
   it('finishes the carry-over only after a refetch succeeds, without posting again', async () => {
-    const MARKER = migrationMarkerKey(mockUser.id)
+    const CARRIED = carriedKey(mockUser.id)
     window.localStorage.setItem('discord_banner_dismissed', '1')
     let feedCalls = 0
     let posts = 0
@@ -1087,10 +1245,12 @@ describe('review follow-ups', () => {
     await screen.findByText('Other tile')
     await waitFor(() => expect(feedCalls).toBe(2))
     // The refetch failed: still held back and not marked.
-    expect(window.localStorage.getItem(MARKER)).toBeNull()
+    expect(window.localStorage.getItem(CARRIED)).toBeNull()
     expect(screen.queryByText('Upgrade to Pro')).not.toBeInTheDocument()
 
-    await waitFor(() => expect(window.localStorage.getItem(MARKER)).toBe('1'), {
+    await waitFor(
+      () => expect(window.localStorage.getItem(CARRIED)).toContain(tile.id),
+      {
       timeout: 4000,
     })
     expect(feedCalls).toBe(3)
@@ -1135,9 +1295,45 @@ describe('one dialog per page load', () => {
       await screen.findByRole('dialog', {}, { timeout: 3000 }),
     ).toHaveTextContent('First dialog')
 
-    await queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed })
+    await queryClient.refetchQueries({ queryKey: queryKeys.notificationFeed(mockUser.id) })
     await new Promise((resolve) => setTimeout(resolve, 1300))
 
     expect(screen.queryByText('Second dialog')).not.toBeInTheDocument()
+  })
+})
+
+describe('the space of the slot', () => {
+  const slotClasses = () =>
+    screen.getByRole('group', { name: 'Notifications' }).className
+
+  it('is the same while waiting, without notices and with notices', async () => {
+    let answer = () => undefined as void
+    const answered = new Promise<void>((resolve) => (answer = resolve))
+    server.use(
+      http.get(feedUrl, async () => {
+        await answered
+        return HttpResponse.json(mockNotificationFeed)
+      }),
+    )
+    renderStack()
+    const waiting = slotClasses()
+    expect(waiting).toContain('pt-3')
+
+    answer()
+    await screen.findByText('Upgrade to Pro')
+    expect(slotClasses()).toBe(waiting)
+
+    cleanup()
+    let empty = false
+    server.use(
+      http.get(feedUrl, () => {
+        empty = true
+        return HttpResponse.json({ ...mockNotificationFeed, notifications: [] })
+      }),
+    )
+    renderStack()
+    await waitFor(() => expect(empty).toBe(true))
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
+    expect(slotClasses()).toBe(waiting)
   })
 })

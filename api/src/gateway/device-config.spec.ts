@@ -173,6 +173,7 @@ describe('device config', () => {
       (key) => APP_SETTINGS[key].target === 'server',
     )
     expect(serverKeys).toEqual([
+      'pollModeEnabled',
       'carrierVerdictEnabled',
       'multipartFailureFinalEnabled',
       'partReportsStoreEnabled',
@@ -184,6 +185,7 @@ describe('device config', () => {
       'deviceLinksInDashboard',
       'deviceLinksMinVersionCode',
       'deviceLinksAutoOpenBrowser',
+      'replacedKeyServeDays',
     ])
     for (const key of serverKeys) {
       expect(config).not.toHaveProperty(key)

@@ -14,6 +14,7 @@ import { UsersService } from '../users/users.service'
 import { WebhookService } from '../webhook/webhook.service'
 import { APP_SETTINGS, SETTING_KEYS, setPlatformValues } from './app-settings'
 import { GatewayController } from './gateway.controller'
+import { MessageTemplatesService } from './templates/message-templates.service'
 import { GatewayService } from './gateway.service'
 import { SmsQueueService } from './queue/sms-queue.service'
 import { Device } from './schemas/device.schema'
@@ -229,6 +230,7 @@ describe('full trace of older app builds with a hand-made key', () => {
       service('AnalyticsService') as any,
       recorder('emailhistories', trace) as any,
       devices as any,
+      recorder('appconnections', trace) as any,
     )
     const moduleRef = await Test.createTestingModule({
       imports: [ThrottlerModule.forRoot([{ ttl: 60_000, limit: 10_000 }])],
@@ -236,6 +238,14 @@ describe('full trace of older app builds with a hand-made key', () => {
       providers: [
         GatewayService,
         { provide: getModelToken(Device.name), useValue: devices },
+        // A send without templateId keeps its body
+        {
+          provide: MessageTemplatesService,
+          useValue: {
+            resolveSend: async (_user: unknown, body: unknown) => ({ body }),
+            markUsed: async () => undefined,
+          },
+        },
         { provide: getModelToken(IdempotencyKey.name), useValue: {} },
         {
           provide: getModelToken(DeviceTombstone.name),
@@ -314,6 +324,33 @@ describe('full trace of older app builds with a hand-made key', () => {
         appVersionCode: 22,
         installId: 'install-1',
       }),
+    )
+  })
+
+  // A phone with push whose build can claim: nothing extra may be read for it
+  it('heartbeat of a build that can claim', async () => {
+    await start({
+      pullInfo: { pullCapable: true, lastUpdated: NOW },
+      pushInstallId: 'install-1',
+      ownerInstallId: 'install-1',
+    })
+    snapshot(
+      await send('post', `/gateway/devices/${DEVICE_ID}/heartbeat`, {
+        fcmToken: 'push-token-old',
+        batteryPercentage: 80,
+        appVersionCode: 22,
+        installId: 'install-1',
+        pullCapable: true,
+        lastPushReceivedAt: NOW.getTime() - 60_000,
+        dedupeSkipCount: 0,
+      }),
+    )
+  })
+
+  it('messages claim of a build that can claim, with claiming off', async () => {
+    await start({ pullInfo: { pullCapable: true, lastUpdated: NOW }, pushInstallId: 'install-1' })
+    snapshot(
+      await send('post', `/gateway/devices/${DEVICE_ID}/messages/claim`, { installId: 'install-1' }),
     )
   })
 

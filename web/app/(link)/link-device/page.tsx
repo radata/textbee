@@ -1,9 +1,11 @@
 import { getServerSession, Session } from 'next-auth'
+import { Smartphone } from 'lucide-react'
 import { authOptions } from '@/lib/auth'
 import { Routes } from '@/config/routes'
 import { appReturnUrl, cleanDeviceId } from '@/lib/device-link-params'
+import SignedOutPanel from '../(components)/signed-out-panel'
 import LinkDevicePanel from './link-device-panel'
-import SignedOutPanel from './signed-out-panel'
+import { FRAMED_TEXT, SIGNED_OUT_TITLE } from './text'
 
 type SearchParams = Record<string, string | string[] | undefined>
 
@@ -27,7 +29,17 @@ export default async function LinkDevicePage({
   const params = await searchParams
   const back = returnPath(params)
 
-  if (!session?.user) return <SignedOutPanel returnTo={back} />
+  if (!session?.user) {
+    return (
+      <SignedOutPanel
+        title={SIGNED_OUT_TITLE}
+        returnTo={back}
+        framedText={FRAMED_TEXT}
+        clearTypedCode
+        icon={<Smartphone strokeWidth={1.5} />}
+      />
+    )
+  }
 
   const first = (value: string | string[] | undefined) =>
     Array.isArray(value) ? value[0] : value

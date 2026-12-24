@@ -3,7 +3,6 @@ package com.vernu.sms.ui.dashboard
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -58,8 +57,12 @@ import com.vernu.sms.dtos.UserProfile
 import com.vernu.sms.helpers.AppNotice
 import com.vernu.sms.helpers.ChannelLinks
 import com.vernu.sms.helpers.Links
+import com.vernu.sms.helpers.DeviceHealthRows
+import com.vernu.sms.helpers.HealthAction
 import com.vernu.sms.helpers.NoticeAction
 import com.vernu.sms.helpers.NoticeLevel
+import com.vernu.sms.helpers.Notices
+import com.vernu.sms.helpers.PushState
 import com.vernu.sms.helpers.SimReport
 import com.vernu.sms.helpers.SmsPermissionHelp
 import com.vernu.sms.ui.components.RestrictedSettingsSteps
@@ -69,6 +72,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import com.vernu.sms.ui.components.AppOutlinedButton
+import com.vernu.sms.ui.components.rememberDeliveryInputs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,7 +87,10 @@ fun DashboardScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) viewModel.loadBanners()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                PushState.appResumed(context)
+                viewModel.loadBanners()
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -97,6 +104,11 @@ fun DashboardScreen(
     }
 
     val permissions = rememberPermissionBanners(state.isReceiveSmsEnabled)
+
+    val delivery = rememberDeliveryInputs()
+    val deliveryBanner = DeviceHealthRows.deliveryBanner(
+        delivery, PushState.lateBannerClosed(context), noticeShown = state.notices.any { it.id in Notices.OTHER_INSTALL_IDS }
+    )
 
     fun openReconnect() = context.startActivity(OnboardingActivity.addApiKeyIntent(context))
 
@@ -154,7 +166,7 @@ fun DashboardScreen(
             Spacer(modifier = Modifier.height(4.dp))
             val notices = state.notices
             // Emits nothing when no banner shows, so the screen stays as it was
-            if (state.isApiKeyRejected || permissions.hasRed || notices.isNotEmpty() || permissions.hasAmber) {
+            if (state.isApiKeyRejected || permissions.hasRed || notices.isNotEmpty() || deliveryBanner != null || permissions.hasAmber) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (state.isApiKeyRejected) {
                         DashboardBanner(
@@ -175,12 +187,31 @@ fun DashboardScreen(
                             )
                         }
                     }
+                    deliveryBanner?.let { banner ->
+                        DashboardBanner(
+                            tone = if (banner.closable) BannerTone.WARNING else BannerTone.ERROR,
+                            title = banner.title,
+                            lines = banner.lines,
+                            actionLabel = banner.actionLabel,
+                            onAction = {
+                                when (banner.action) {
+                                    HealthAction.ADD_API_KEY -> openReconnect()
+                                    HealthAction.OPEN_BATTERY_SETTINGS -> SmsPermissionHelp.openBatterySettings(context)
+                                    // Device health has the switch and the tips for this phone
+                                    else -> onNavigateToHealth()
+                                }
+                            },
+                            onClose = if (banner.closable) { { viewModel.closeLateBanner() } } else null,
+                            filledAction = !banner.closable
+                        )
+                    }
                     AmberPermissionCard(permissions)
                 }
             }
             DeviceIdentityHeader(deviceName = state.deviceName, deviceId = state.deviceId)
             DeviceControlsCard(
                 state = state,
+                gatewayDetail = DeviceHealthRows.gatewayDetail(delivery.copy(gatewayEnabled = state.isGatewayEnabled)),
                 onToggle = { viewModel.toggleGateway(it) },
                 onReceiveSmsToggle = { viewModel.setReceiveSms(it) }
             )
@@ -238,12 +269,14 @@ private fun InsetDivider() {
 @Composable
 private fun DeviceControlsCard(
     state: DashboardState,
+    gatewayDetail: String,
     onToggle: (Boolean) -> Unit,
     onReceiveSmsToggle: (Boolean) -> Unit
 ) {
     FlatCard {
         GatewayStatusRow(
             enabled = state.isGatewayEnabled,
+            detail = gatewayDetail,
             busy = state.isTogglingGateway,
             onToggle = onToggle
         )
@@ -394,14 +427,13 @@ private fun DeviceIdChip(deviceId: String) {
 @Composable
 private fun GatewayStatusRow(
     enabled: Boolean,
+    detail: String,
     busy: Boolean,
     onToggle: (Boolean) -> Unit
 ) {
     val statusColor = if (enabled) StatusColors.success
                       else MaterialTheme.colorScheme.onSurfaceVariant
     val statusText = if (enabled) "Gateway enabled" else "Gateway disabled"
-    val statusDetail = if (enabled) "This phone is connected and ready."
-                       else "This phone is not handling messages."
 
     Row(
         modifier = Modifier
@@ -423,7 +455,7 @@ private fun GatewayStatusRow(
                 color = statusColor
             )
             Text(
-                text = statusDetail,
+                text = detail,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -576,12 +608,7 @@ private fun NoticeBanner(notice: AppNotice, onClose: () -> Unit, onOpenDeviceHea
                 )
                 NoticeAction.DeviceHealth -> onOpenDeviceHealth()
                 NoticeAction.AddApiKey -> open(OnboardingActivity.addApiKeyIntent(context))
-                NoticeAction.BatterySettings -> try {
-                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                } catch (e: Exception) {
-                    // Some phones have no such screen, as on the Device health screen
-                    SmsPermissionHelp.openAppSettings(context)
-                }
+                NoticeAction.BatterySettings -> SmsPermissionHelp.openBatterySettings(context)
                 null -> Unit
             }
         },
@@ -636,7 +663,10 @@ private fun SimCardsSection(sims: List<SimInfoDTO>) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     softWrap = false,
+                    // Cut the middle, so the slot number at the end stays visible
+                    overflow = TextOverflow.MiddleEllipsis,
                     modifier = Modifier
+                        .widthIn(max = 160.dp)
                         .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 )

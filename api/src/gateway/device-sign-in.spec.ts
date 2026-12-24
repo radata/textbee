@@ -217,7 +217,7 @@ describe('device routes and phone sign-in', () => {
       expect(unset?.[1]).toMatchObject({ user: USER_ID, phoneId: hash })
       expect(String((unset?.[1] as any)._id.$ne)).toBe(DEVICE_ID)
       expect(unset?.[2]).toEqual({ $unset: { phoneId: 1, phoneSigner: 1, phoneIdSource: 1 } })
-      expect(authService.revokeOtherSignInKeys).toHaveBeenCalledWith(new Types.ObjectId(DEVICE_ID), KEY_ID)
+      expect(authService.revokeOtherSignInKeys).toHaveBeenCalledWith(new Types.ObjectId(DEVICE_ID), KEY_ID, expect.any(Date))
       const completed = linkCalls.find(([name]) => name === 'updateOne')
       expect(completed?.[1]).toEqual({ _id: LINK_ID, status: 'delivered' })
       expect((completed?.[2] as any).$set.status).toBe('completed')
@@ -314,6 +314,48 @@ describe('device routes and phone sign-in', () => {
     })
   })
 
+  describe('app package', () => {
+    const withPackage = { ...headers, appPackage: 'com.example.app' }
+
+    it('a heartbeat stores the package it names, and null when it names none', async () => {
+      await service.heartbeat(DEVICE_ID, {} as any, undefined, withPackage)
+      expect(lastSet('findByIdAndUpdate')).toMatchObject({ appPackage: 'com.example.app' })
+
+      build()
+      stored.appPackage = 'com.example.app'
+      await service.heartbeat(DEVICE_ID, {} as any, undefined, withPackage)
+      expect(lastSet('findByIdAndUpdate')).not.toHaveProperty('appPackage')
+
+      build()
+      await service.heartbeat(DEVICE_ID, {} as any, undefined, headers)
+      expect(lastSet('findByIdAndUpdate')).toMatchObject({ appPackage: null })
+
+      build()
+      delete stored.appPackage
+      await service.heartbeat(DEVICE_ID, {} as any, undefined, headers)
+      expect(lastSet('findByIdAndUpdate')).not.toHaveProperty('appPackage')
+    })
+
+    it('an update and a registration store it only when the call names one', async () => {
+      await service.updateDevice(DEVICE_ID, { fcmToken: 'push-new' } as any, { phone: withPackage })
+      expect(lastSet('findByIdAndUpdate')).toMatchObject({ appPackage: 'com.example.app' })
+
+      stored.appPackage = 'com.example.app'
+      await service.updateDevice(DEVICE_ID, { name: 'Office' } as any, { phone: {} })
+      expect(lastSet('findByIdAndUpdate')).not.toHaveProperty('appPackage')
+
+      await service.registerDevice(
+        { fcmToken: 'push-new', model: 'Pixel 8', brand: 'Google', appVersionCode: 24 } as any,
+        { _id: USER_ID } as any,
+        KEY_ID,
+        withPackage,
+      )
+      const created = deviceCalls.find(([name]) => name === 'create')?.[1] as any
+      expect(created.appPackage).toBe('com.example.app')
+      expect(created.appVersionHistory[0].appPackage).toBe('com.example.app')
+    })
+  })
+
   describe('disconnect', () => {
     const signInKey = { _id: KEY_ID, source: 'device-link' }
     const handMade = { _id: KEY_ID }
@@ -333,6 +375,9 @@ describe('device routes and phone sign-in', () => {
           ownerInstallId: 1,
           dispatchBusyUntil: 1,
           dispatchPriorityBusyUntil: 1,
+          offlineAlert: 1,
+          'pullInfo.pullCapable': 1,
+          pushInfo: 1,
           // Off by the app's own disconnect, not the dashboard's
           turnedOffBy: 1,
           turnedOffAt: 1,

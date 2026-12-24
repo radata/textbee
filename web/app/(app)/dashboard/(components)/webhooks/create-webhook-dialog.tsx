@@ -41,13 +41,15 @@ import { useToast } from '@/hooks/use-toast'
 import { useCreateWebhook } from '@/lib/api'
 import { apiErrorMessage } from '@/lib/utils/errorHandler'
 import { WebhookDeviceField } from './webhook-device-field'
+import { WebhookUrlField } from './webhook-url-field'
+import { deliveryUrlSchema } from '@/lib/webhook-url'
 
 const formSchema = z.object({
   name: z
     .string()
     .max(64, { message: 'Name must be 64 characters or fewer' })
     .optional(),
-  deliveryUrl: z.string().url({ message: 'Please enter a valid URL' }),
+  deliveryUrl: deliveryUrlSchema(),
   events: z.array(z.string()).min(1, { message: 'Select at least one event' }),
   // Empty means every device.
   deviceIds: z.array(z.string()),
@@ -129,7 +131,9 @@ export function CreateWebhookDialog({
     'MESSAGE_SENT',
     'MESSAGE_DELIVERED',
     'MESSAGE_FAILED',
-    
+    'DEVICE_OFFLINE',
+    'DEVICE_ONLINE',
+
     // TODO: handle these events better in the future
     // 'UNKNOWN_STATE',
     // 'SMS_STATUS_UPDATED',
@@ -167,26 +171,7 @@ export function CreateWebhookDialog({
                 </FormItem>
               )}
             />
-            <FormField
-              control={form.control}
-              name='deliveryUrl'
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Delivery URL</FormLabel>
-                  <FormControl>
-                    <Input
-                      placeholder='https://api.example.com/webhooks'
-                      {...field}
-                    />
-                  </FormControl>
-                  <FormDescription>
-                    The URL where webhook notifications will be sent via POST
-                    requests
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
+            <WebhookUrlField control={form.control} name='deliveryUrl' />
             <FormField
               control={form.control}
               name='signingSecret'

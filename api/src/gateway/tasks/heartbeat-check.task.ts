@@ -10,15 +10,15 @@ import { heartbeatAndroidConfig, pushData } from '../fcm-push-options'
 import { withSendTimeout } from '../queue/send-timeout'
 import { MonitoredJob, pingJob } from '../../common/job-monitor'
 import { resolveSetting } from '../app-settings'
-import { deviceVersionCode } from '../push-ownership'
+import {
+  PERIODIC_JOB_MIN_VERSION_CODE,
+  STALE_AFTER_MS,
+} from '../../device-alerts/rules/watch-rules'
+
+export { PERIODIC_JOB_MIN_VERSION_CODE, STALE_AFTER_MS }
 
 // FCM accepts at most 500 messages per sendEach call
 export const FCM_BATCH_SIZE = 500
-// A device is stale once it has not reported for this long
-export const STALE_AFTER_MS = 30 * 60 * 1000
-// From this build the device's own job period sets its limit
-export const PERIODIC_JOB_MIN_VERSION_CODE = 22
-export const PERIODIC_JOB_GRACE_MS = 15 * 60 * 1000
 // The batches of one run are spread over this window, so the phones' replies
 // arrive spread out too instead of all in the same minute
 export const PUSH_SPREAD_MS = 20 * 60 * 1000
@@ -26,6 +26,8 @@ export const PUSH_SPREAD_MS = 20 * 60 * 1000
 export const BATCH_RETRY_DELAY_MS = 5_000
 // No new batch starts after this, so a run never overlaps the next hour
 export const RUN_BUDGET_MS = 50 * 60 * 1000
+// A device without a saved heartbeatEnabled is pushed only if it reported this recently
+export const UNSET_HEARTBEAT_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
 
 type StaleDevice = { _id: Types.ObjectId; user?: Types.ObjectId; fcmToken?: string }
 
@@ -36,11 +38,20 @@ type StaleCandidate = StaleDevice & {
   configOverrides?: Record<string, unknown> | null
 }
 
-// How long the device may stay silent before it counts as offline
+// How long the device may stay silent before it gets a push. No grace on top of
+// the job period: the check runs hourly, so a device just under its limit would
+// wait another hour. Offline alerts keep their own limit (staleLimitMs).
 export function staleAfterMs(device: StaleCandidate): number {
-  if (deviceVersionCode(device) < PERIODIC_JOB_MIN_VERSION_CODE) return STALE_AFTER_MS
-  const minutes = resolveSetting('periodicJobMinutes', device.configOverrides) as number
-  return minutes * 60 * 1000 + PERIODIC_JOB_GRACE_MS
+  const build = device.appVersionInfo?.versionCode ?? device.appVersionCode ?? 0
+  if (build < PERIODIC_JOB_MIN_VERSION_CODE) return STALE_AFTER_MS
+  return Math.max(STALE_AFTER_MS, jobMinutes(device) * 60 * 1000)
+}
+
+// The device's job period, as its heartbeat config gives it
+export function jobMinutes(device: {
+  configOverrides?: Record<string, unknown> | null
+}): number {
+  return resolveSetting('periodicJobMinutes', device.configOverrides) as number
 }
 
 export interface HeartbeatRunSummary {
@@ -217,9 +228,25 @@ export class HeartbeatCheckTask {
     // The shortest limit of any build; longer per-device limits narrow below
     const staleBefore = new Date(now - STALE_AFTER_MS)
     const filter: Record<string, unknown> = {
-      heartbeatEnabled: true,
       enabled: true,
-      $or: [{ lastHeartbeat: null }, { lastHeartbeat: { $lt: staleBefore } }],
+      $or: [
+        {
+          heartbeatEnabled: true,
+          $or: [
+            { lastHeartbeat: null },
+            { lastHeartbeat: { $lt: staleBefore } },
+          ],
+        },
+        // Schema defaults do not apply to query filters, and older records have
+        // no saved value. Null matches a missing field, so unset counts as on.
+        {
+          heartbeatEnabled: null,
+          lastHeartbeat: {
+            $gte: new Date(now - UNSET_HEARTBEAT_WINDOW_MS),
+            $lt: staleBefore,
+          },
+        },
+      ],
       fcmToken: { $exists: true, $nin: [null, ''] },
       fcmTokenInvalidatedAt: { $exists: false },
     }

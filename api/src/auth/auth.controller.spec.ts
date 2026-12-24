@@ -1,10 +1,14 @@
+import { ZapierWebhooksService } from '../webhook/zapier-webhooks.service'
 import { HttpStatus, RequestMethod } from '@nestjs/common'
 import {
+  GUARDS_METADATA,
   HTTP_CODE_METADATA,
   METHOD_METADATA,
   PATH_METADATA,
 } from '@nestjs/common/constants'
 import { AuthController } from './auth.controller'
+import { AuthGuard } from './guards/auth.guard'
+import { LoginSessionGuard } from './guards/login-session.guard'
 
 describe('AuthController correct-email routes', () => {
   const emailCorrectionService = {
@@ -68,7 +72,13 @@ describe('AuthController correct-email routes', () => {
 })
 
 describe('AuthController who-am-i', () => {
-  const controller = new AuthController({} as any, {} as any, {} as any, {} as any)
+  const isEmailVerificationWaived = jest.fn()
+  const controller = new AuthController(
+    {} as any,
+    { isEmailVerificationWaived } as any,
+    {} as any,
+    {} as any,
+  )
   const user = {
     _id: 'user_1',
     name: 'Sam',
@@ -78,7 +88,29 @@ describe('AuthController who-am-i', () => {
     signupLocation: { city: 'Toronto' },
   }
 
-  it('answers the whole account for a login session, as before', async () => {
+  beforeEach(() => isEmailVerificationWaived.mockReset())
+
+  it('answers a verified login session as before, without a lookup', async () => {
+    const verified = { ...user, emailVerifiedAt: new Date() }
+    const answer = await controller.whoAmI({ user: verified })
+    expect(answer.data).toBe(verified)
+    expect(isEmailVerificationWaived).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])(
+    'tells an unverified login session if the email check is waived: %s',
+    async (waived) => {
+      isEmailVerificationWaived.mockResolvedValue(waived)
+      await expect(controller.whoAmI({ user })).resolves.toEqual({
+        data: { ...user, emailVerificationWaived: waived },
+      })
+      expect(isEmailVerificationWaived).toHaveBeenCalledWith('user_1')
+    },
+  )
+
+  it('answers without the waiver field when the lookup fails', async () => {
+    jest.spyOn(console, 'error').mockImplementationOnce(() => undefined)
+    isEmailVerificationWaived.mockRejectedValue(new Error('connection lost'))
     const answer = await controller.whoAmI({ user })
     expect(answer.data).toBe(user)
   })
@@ -88,6 +120,7 @@ describe('AuthController who-am-i', () => {
     await expect(controller.whoAmI(handMade)).resolves.toEqual({
       data: { ...user, accountLabel: 'sam@example.com' },
     })
+    expect(isEmailVerificationWaived).not.toHaveBeenCalled()
   })
 
   it('leaves the account label out for an account without an email', async () => {
@@ -111,7 +144,14 @@ describe('AuthController who-am-i', () => {
 
 describe('AuthController revoke', () => {
   const disconnectRevokedSignInKey = jest.fn()
-  const moduleRef = { get: jest.fn().mockReturnValue({ disconnectRevokedSignInKey }) }
+  const removeIfDisconnected = jest.fn()
+  const moduleRef = {
+    get: jest.fn((token) =>
+      token === ZapierWebhooksService
+        ? { removeIfDisconnected }
+        : { disconnectRevokedSignInKey },
+    ),
+  }
   const revokeApiKey = jest.fn()
   const controller = new AuthController(
     { revokeApiKey } as any,
@@ -123,6 +163,7 @@ describe('AuthController revoke', () => {
 
   beforeEach(() => {
     disconnectRevokedSignInKey.mockReset().mockResolvedValue(undefined)
+    removeIfDisconnected.mockReset().mockResolvedValue(0)
     revokeApiKey.mockReset()
   })
 
@@ -139,6 +180,28 @@ describe('AuthController revoke', () => {
     revokeApiKey.mockResolvedValue({ _id: 'key_1' })
     await controller.revokeApiKey({ id: 'key_1' })
     expect(disconnectRevokedSignInKey).not.toHaveBeenCalled()
+    expect(removeIfDisconnected).not.toHaveBeenCalled()
+  })
+
+  it('ends the Zapier webhooks of the key owner after a connected app is disconnected', async () => {
+    revokeApiKey.mockResolvedValue({ _id: 'key_3', source: 'app-connection', user: 'user_1' })
+    await controller.revokeApiKey({ id: 'key_3' })
+    expect(removeIfDisconnected.mock.calls).toEqual([['user_1']])
+    expect(disconnectRevokedSignInKey).not.toHaveBeenCalled()
+  })
+
+  it('answers 200 and logs when ending the Zapier webhooks fails', async () => {
+    revokeApiKey.mockResolvedValue({ _id: 'key_3', source: 'app-connection', user: 'user_1' })
+    removeIfDisconnected.mockRejectedValue(new Error('database down'))
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined)
+    await expect(controller.revokeApiKey({ id: 'key_3' })).resolves.toEqual({
+      message: 'API Key Revoked',
+    })
+    expect(log).toHaveBeenCalledWith(
+      'failed to delete the webhooks of a disconnected app',
+      expect.any(Error),
+    )
+    log.mockRestore()
   })
 
   it('runs the disconnect again for a sign-in key that was revoked already, so a retry heals a failed one', async () => {
@@ -160,5 +223,18 @@ describe('AuthController revoke', () => {
       expect.any(Error),
     )
     log.mockRestore()
+  })
+})
+
+describe('AuthController notification-preferences', () => {
+  it('takes a dashboard login only, never an API key', () => {
+    const handler = AuthController.prototype.updateNotificationPreferences
+    expect(Reflect.getMetadata(PATH_METADATA, handler)).toBe(
+      '/notification-preferences',
+    )
+    expect(Reflect.getMetadata(GUARDS_METADATA, handler)).toEqual([
+      LoginSessionGuard,
+      AuthGuard,
+    ])
   })
 })

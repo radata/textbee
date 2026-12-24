@@ -2,6 +2,7 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose'
 import { Document, SchemaTypes, Types } from 'mongoose'
 import { User } from '../../users/schemas/user.schema'
 import type { AppVersionHistoryEntry } from '../app-version-history'
+import { deliveryMode } from '../delivery-mode'
 import { INSTALL_SOURCES, InstallSource } from '../install-source'
 
 export type DeviceDocument = Device & Document
@@ -9,9 +10,16 @@ export type DeviceDocument = Device & Document
 export const PHONE_ID_SOURCES = ['sign-in', 'heartbeat'] as const
 export type PhoneIdSource = (typeof PHONE_ID_SOURCES)[number]
 
-// Why a device is off, when something other than the user turned it off
-export const TURNED_OFF_BY = ['dashboard-disconnect'] as const
+// Why a device is off, when the account turned it off outside the app.
+// link-page: turned off to make room for another phone. Unlike a dashboard
+// disconnect, the phone never turns itself on again.
+export const TURNED_OFF_BY = ['dashboard-disconnect', 'link-page'] as const
 export type TurnedOffBy = (typeof TURNED_OFF_BY)[number]
+
+/** The account turned the device off outside the app, for either reason. */
+export function turnedOffByAccount(device: { turnedOffBy?: string }): boolean {
+  return (TURNED_OFF_BY as readonly string[]).includes(device.turnedOffBy ?? '')
+}
 
 /** Default delay between SMS sends (seconds). 5s helps avoid carrier/device throttling. */
 export const DEFAULT_SMS_SEND_DELAY_SECONDS = 5
@@ -26,8 +34,8 @@ export class Device {
   @Prop({ type: Boolean, default: false })
   enabled: boolean
 
-  // Set while the device is off because the account disconnected it in the
-  // dashboard. Any other change of enabled clears these four fields.
+  // Set while the device is off because the account turned it off in the
+  // dashboard or on the link page. Turning it on clears these four fields.
   @Prop({ type: String, enum: TURNED_OFF_BY })
   turnedOffBy?: TurnedOffBy
 
@@ -303,6 +311,40 @@ export class Device {
   @Prop({ type: SchemaTypes.Mixed })
   configOverrides?: Record<string, unknown>
 
+  // Owner switch for offline alerts; absent means on
+  @Prop({ type: Boolean })
+  offlineAlertsEnabled?: boolean
+
+  // The open offline episode: set by the offline check, cleared by the next
+  // heartbeat. channels lists the channels that were sent; none when the
+  // episode was not announced (repeat window, plan, switch off).
+  @Prop({
+    type: {
+      since: Date,
+      notifiedAt: Date,
+      channels: [String],
+      skipped: String,
+      retryAt: Date,
+      retryChannels: [String],
+      _id: false,
+    },
+    default: undefined,
+  })
+  offlineAlert?: {
+    since: Date
+    notifiedAt?: Date
+    channels?: string[]
+    skipped?: string
+    // A 'repeat' episode alerts once this time is past; an alert whose
+    // retryChannels failed sends on them once more
+    retryAt?: Date
+    retryChannels?: string[]
+  }
+
+  // Last time an offline alert went out; kept after the episode ends, for the repeat window
+  @Prop({ type: Date })
+  offlineAlertNotifiedAt?: Date
+
   // Last time the app asked for messages its push may have missed
   @Prop({ type: Date })
   lastPendingPollAt?: Date
@@ -330,9 +372,38 @@ export class Device {
     lastUpdated?: Date
   }
 
+  // What the app last reported about push on the phone, as raw values
+  @Prop({
+    type: {
+      playServicesStatus: Number,
+      tokenError: String,
+      checkedAt: Date,
+      unavailableSince: Date,
+    },
+  })
+  pushInfo?: {
+    // Android's own code: 0 works, 1 missing, 2 update needed, 3 turned off,
+    // 9 not genuine, 18 updating
+    playServicesStatus?: number | null
+    tokenError?: string | null
+    checkedAt?: Date
+    // Start of the reports in a row that the app got no token, while the
+    // stored token stays
+    unavailableSince?: Date | null
+  }
+
   // Last time the app claimed messages through the claim endpoint
   @Prop({ type: Date })
   lastClaimAt?: Date
+
+  // Id of the last claim that named one, so a repeat is recognised without
+  // looking at the messages
+  @Prop({ type: String, select: false })
+  lastClaimId?: string
+
+  // Last time messages were left for a claim. Without it, none waits.
+  @Prop({ type: Date })
+  messagesLeftAt?: Date
 
   // Projected time the device finishes every message already planned for it
   @Prop({ type: Date, select: false })
@@ -365,6 +436,7 @@ export class Device {
         versionName: String,
         installSource: { type: String, enum: INSTALL_SOURCES },
         installerPackage: String,
+        appPackage: String,
         installedAt: Date,
         firstSeenAt: Date,
         lastSeenAt: Date,
@@ -417,6 +489,29 @@ export class Device {
   })
   otherInstallCalls?: { count?: number; lastAt?: Date }
 
+  // Package name of the app, as the app last reported it. Absent for builds
+  // that send none, which run the original package.
+  @Prop({ type: String, select: false })
+  appPackage?: string
+
+  // When a sign-in reconnect gave the device to a newer install. Calls of
+  // every other install are then served as from a replaced install.
+  @Prop({ type: Date, select: false })
+  replacedInstallAt?: Date
+
+  // The install that took the device over at replacedInstallAt
+  @Prop({ type: String, select: false })
+  replacingInstallId?: string
+
+  // When that install first reported a received SMS or turned receiving on.
+  // From then on, received SMS from a replaced install are dropped.
+  @Prop({ type: Date, select: false })
+  replacingInstallReceivesAt?: Date
+
+  // Last heartbeat of a replaced install
+  @Prop({ type: Date, select: false })
+  replacedInstallLastSeenAt?: Date
+
   // set by { timestamps: true }; declared here for typing only, no @Prop
   createdAt?: Date
   updatedAt?: Date
@@ -437,7 +532,10 @@ export const DEVICE_HIDDEN_FIELDS = [
   'installId',
   'pushInstallId',
   'pullInfo',
+  'pushInfo',
   'lastClaimAt',
+  'lastClaimId',
+  'messagesLeftAt',
   'dispatchBusyUntil',
   'dispatchPriorityBusyUntil',
   'installSource',
@@ -453,13 +551,18 @@ export const DEVICE_HIDDEN_FIELDS = [
   'phoneIdSource',
   'ownerInstallId',
   'otherInstallCalls',
+  'appPackage',
+  'replacedInstallAt',
+  'replacingInstallId',
+  'replacingInstallReceivesAt',
+  'replacedInstallLastSeenAt',
   'turnedOffBy',
   'turnedOffAt',
   'turnedOffInstallId',
   'turnedOffKeyId',
 ] as const
 
-// Clears the record of a dashboard disconnect
+// Clears the record of why the account turned the device off
 export const DISCONNECT_RECORD_UNSET = {
   turnedOffBy: 1,
   turnedOffAt: 1,
@@ -467,11 +570,32 @@ export const DISCONNECT_RECORD_UNSET = {
   turnedOffKeyId: 1,
 } as const
 
+// What deliveryMode is computed from
+const DELIVERY_MODE_FIELDS = [
+  'fcmToken',
+  'fcmTokenInvalidatedAt',
+  'lastHeartbeat',
+  'pullInfo',
+  'pushInfo',
+  'configOverrides',
+  'appVersionInfo',
+  'appVersionCode',
+]
+
 DeviceSchema.set('toJSON', {
-  transform: (_doc, ret) => {
+  transform: (doc, ret: Record<string, any>) => {
+    // Left out when the query did not load every field it needs
+    if (DELIVERY_MODE_FIELDS.every((field) => doc.isSelected(field))) {
+      ret.deliveryMode = deliveryMode(ret)
+    }
     for (const field of DEVICE_HIDDEN_FIELDS) delete ret[field]
     return ret
   },
 })
 
 DeviceSchema.index({ user: 1 })
+
+// Serves the offline check: devices without an open episode whose last
+// heartbeat is in the watch range. Build on Atlas before deploying.
+DeviceSchema.index({ 'offlineAlert.since': 1, lastHeartbeat: 1 })
+DeviceSchema.index({ 'offlineAlert.retryAt': 1 }, { sparse: true })

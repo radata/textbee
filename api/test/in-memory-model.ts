@@ -15,6 +15,7 @@ export function matches(row: Row, filter: Row): boolean {
   return Object.entries(filter).every(([key, condition]) => {
     if (key === '$or') return (condition as Row[]).some((part) => matches(row, part))
     if (key === '$and') return (condition as Row[]).every((part) => matches(row, part))
+    if (key === '$nor') return !(condition as Row[]).some((part) => matches(row, part))
     const value = row[key]
     const isOperator =
       condition &&
@@ -34,6 +35,8 @@ export function matches(row: Row, filter: Row): boolean {
           return value === undefined || !sameValue(value, arg)
         case '$in':
           return (arg as unknown[]).some((entry) => sameValue(value, entry))
+        case '$nin':
+          return !(arg as unknown[]).some((entry) => sameValue(value, entry))
         case '$gt':
           return value !== undefined && value !== null && value > arg
         case '$gte':
@@ -42,6 +45,13 @@ export function matches(row: Row, filter: Row): boolean {
           return value !== undefined && value !== null && value < arg
         case '$lte':
           return value !== undefined && value !== null && value <= arg
+        case '$regex':
+          return (
+            typeof value === 'string' &&
+            new RegExp(arg, (condition as Row).$options ?? '').test(value)
+          )
+        case '$options':
+          return true
         default:
           throw new Error(`operator ${op} not supported`)
       }
@@ -68,6 +78,9 @@ class Query<T> implements PromiseLike<T> {
   }
   then<A, B>(ok?: (value: T) => A | PromiseLike<A>, ko?: (reason: any) => B | PromiseLike<B>) {
     return Promise.resolve(this.run()).then(ok, ko)
+  }
+  catch<B>(ko?: (reason: any) => B | PromiseLike<B>) {
+    return this.then(undefined, ko)
   }
 }
 
@@ -106,8 +119,46 @@ export class InMemoryModel {
     return this.findOne({ _id: id })
   }
 
-  find(filter: Row) {
-    return new Query(() => this.rows.filter((row) => matches(row, filter)).map((row) => ({ ...row })))
+  find(
+    filter: Row,
+    _projection?: unknown,
+    options: {
+      limit?: number
+      skip?: number
+      sort?: Record<string, 1 | -1>
+      collation?: { strength?: number }
+    } = {},
+  ) {
+    return new Query(() => {
+      const found = this.rows.filter((row) => matches(row, filter)).map((row) => ({ ...row }))
+      // Sort fields in order. ObjectIds and dates compare by their string and
+      // time; a missing value sorts lowest, as in MongoDB. Collation strength
+      // 1 or 2 compares text without case.
+      const caseless = (options.collation?.strength ?? 3) <= 2
+      const compare = (a: unknown, b: unknown): number => {
+        if (a == null || b == null) return a == null ? (b == null ? 0 : -1) : 1
+        if (a instanceof Date || b instanceof Date) {
+          return new Date(a as any).getTime() - new Date(b as any).getTime()
+        }
+        if (caseless && typeof a === 'string' && typeof b === 'string') {
+          return a.localeCompare(b, 'en', { sensitivity: 'accent' })
+        }
+        const [x, y] = [String(a), String(b)]
+        return x < y ? -1 : x > y ? 1 : 0
+      }
+      const keys = Object.entries(options.sort ?? {})
+      if (keys.length) {
+        found.sort((a, b) => {
+          for (const [field, order] of keys) {
+            const result = compare(a[field], b[field])
+            if (result) return result * order
+          }
+          return 0
+        })
+      }
+      const from = options.skip ?? 0
+      return options.limit ? found.slice(from, from + options.limit) : found.slice(from)
+    })
   }
 
   findOneAndUpdate(filter: Row, update: Row, options: Row = {}) {
@@ -150,6 +201,12 @@ export class InMemoryModel {
       for (const row of rows) applyUpdate(row, update, false)
       return { matchedCount: rows.length, modifiedCount: rows.length }
     })
+  }
+
+  async deleteOne(filter: Row) {
+    const index = this.rows.findIndex((row) => matches(row, filter))
+    if (index >= 0) this.rows.splice(index, 1)
+    return { deletedCount: index >= 0 ? 1 : 0 }
   }
 
   async countDocuments(filter: Row) {

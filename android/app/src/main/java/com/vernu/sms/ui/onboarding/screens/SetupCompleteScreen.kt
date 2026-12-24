@@ -4,13 +4,16 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.compose.animation.core.*
 import com.vernu.sms.AppConstants
+import com.vernu.sms.helpers.DeviceHealthRows
 import com.vernu.sms.helpers.HeartbeatManager
 import com.vernu.sms.helpers.Links
 import com.vernu.sms.helpers.SharedPreferenceHelper
 import com.vernu.sms.helpers.ChannelLinks
 import com.vernu.sms.helpers.SmsPermissionHelp
+import com.vernu.sms.ui.components.DeliveryNote
 import com.vernu.sms.ui.components.ReceiveSmsPermissionState
 import com.vernu.sms.ui.components.RestrictedSettingsCard
+import com.vernu.sms.ui.components.rememberDeliveryInputs
 import com.vernu.sms.ui.components.rememberReceiveSmsPermission
 import com.vernu.sms.ui.theme.StatusColors
 import androidx.compose.foundation.BorderStroke
@@ -76,6 +79,9 @@ fun SetupCompleteScreen(
         ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
 
     var canSendSms by remember { mutableStateOf(checkSendSms()) }
+    val delivery = rememberDeliveryInputs()
+    val ready = canSendSms && !DeviceHealthRows.cannotSend(delivery)
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -91,6 +97,24 @@ fun SetupCompleteScreen(
     fun setReceiveSms(enabled: Boolean) {
         saveReceiveSms(enabled)
         if (enabled && canSendSms) receivePermission.requestIfAskable()
+    }
+
+    // Asked when the sign-in suggested it, until the user answers. "Turn on" uses the switch, so it saves and asks for the permission.
+    if (state.suggestReceiveSms && !receiveSmsEnabled) {
+        AlertDialog(
+            onDismissRequest = { viewModel.setSuggestReceiveSms(false) },
+            title = { Text("Turn on receive SMS?") },
+            text = { Text("See incoming SMS in your dashboard, API and webhooks.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.setSuggestReceiveSms(false)
+                    setReceiveSms(true)
+                }) { Text("Turn on") }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.setSuggestReceiveSms(false) }) { Text("Not now") }
+            }
+        )
     }
 
     val canSendSmsAtStart = remember { canSendSms }
@@ -127,13 +151,13 @@ fun SetupCompleteScreen(
                 .size(96.dp)
                 .scale(scale.value)
                 .background(
-                    if (canSendSms) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                     CircleShape
                 ),
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = if (canSendSms) Icons.Default.Check else Icons.Default.Warning,
+                imageVector = if (ready) Icons.Default.Check else Icons.Default.Warning,
                 contentDescription = null,
                 modifier = Modifier.size(48.dp),
                 tint = Color.White
@@ -143,7 +167,7 @@ fun SetupCompleteScreen(
         Spacer(modifier = Modifier.height(32.dp))
 
         Text(
-            text = if (canSendSms) "You're all set!" else "Your phone cannot send SMS yet",
+            text = DeviceHealthRows.setupHeadline(delivery, canSendSms),
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center
@@ -264,6 +288,8 @@ fun SetupCompleteScreen(
                 textAlign = TextAlign.Center
             )
         }
+
+        DeliveryNote(delivery)
 
         Spacer(modifier = Modifier.height(32.dp))
 

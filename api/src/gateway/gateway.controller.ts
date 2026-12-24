@@ -52,8 +52,11 @@ import {
   ClaimMessagesInputDTO,
   HeartbeatInputDTO,
   HeartbeatResponseDTO,
+  OfflineAlertsInputDTO,
+  OfflineAlertsResponseDTO,
 } from './gateway.dto'
 import { GatewayService } from './gateway.service'
+import { MessageTemplatesService } from './templates/message-templates.service'
 import { batchRequestDetails } from './batch-request'
 import {
   IDEMPOTENCY_KEY_HEADER,
@@ -70,13 +73,26 @@ import { parseMessageQuery } from './message-query'
 import { parseLinkHeaders } from '../device-links/device-link-input'
 import { DEVICE_LINK_KEY_SOURCE } from '../auth/schemas/api-key.schema'
 
-// The key of a request when it is a phone sign-in key
+// The key of a request when it is a live phone sign-in key
 const signInKeyOf = (req: any) =>
-  req?.apiKey?.source === DEVICE_LINK_KEY_SOURCE ? req.apiKey : undefined
+  req?.apiKey?.source === DEVICE_LINK_KEY_SOURCE && !req.replacedSignInKey
+    ? req.apiKey
+    : undefined
+
+// The request's key is a sign-in key revoked when another install took the
+// device over: always served as a replaced install
+const replacedKeyOf = (req: any) => req?.replacedSignInKey === true
 
 const DEVICE_ID_PARAM = {
   name: 'id',
   description: 'Device id, from GET /gateway/devices.',
+} as const
+
+// A sign-in key revoked when another install took the device over cannot send
+const DEVICE_MOVED_RESPONSE = {
+  status: 403,
+  description:
+    'The device now runs in another install of the app. The key of the replaced install cannot send (code DEVICE_MOVED).',
 } as const
 
 const UNAUTHORIZED_RESPONSE = {
@@ -165,7 +181,10 @@ function parsePagination(query: {
 @ApiSecurity('x-api-key')
 @Controller('gateway')
 export class GatewayController {
-  constructor(private readonly gatewayService: GatewayService) {}
+  constructor(
+    private readonly gatewayService: GatewayService,
+    private readonly templates: MessageTemplatesService,
+  ) {}
 
   @UseGuards(AuthGuard)
   @ApiOperation({
@@ -261,10 +280,11 @@ export class GatewayController {
   @UseGuards(AuthGuard, CanModifyDevice)
   @Get('/devices/:id')
   async getDevice(@Param('id') deviceId: string) {
+    // The reply never holds the push token; deliveryMode is computed from it
     const data = await this.gatewayService.getDeviceById(
       deviceId,
       undefined,
-      '-fcmToken -serial',
+      '-serial',
     )
     return { data }
   }
@@ -300,7 +320,12 @@ export class GatewayController {
     const data = await this.gatewayService.updateDevice(
       deviceId,
       pickDeviceUpdateFields(input),
-      { apiKeyId: signInKey?._id, requestKeyId: req.apiKey?._id, phone },
+      {
+        apiKeyId: signInKey?._id,
+        requestKeyId: req.apiKey?._id,
+        phone,
+        replacedKey: replacedKeyOf(req),
+      },
     )
     if (signInKey) {
       await this.gatewayService.completeSignInConnect(deviceId, signInKey, phone)
@@ -336,6 +361,7 @@ export class GatewayController {
       req.apiKey?._id,
       parseLinkHeaders(req.headers),
       !!signInKeyOf(req),
+      replacedKeyOf(req),
     )
     return data
   }
@@ -358,6 +384,7 @@ export class GatewayController {
       deviceId,
       req.apiKey,
       parseLinkHeaders(req.headers),
+      replacedKeyOf(req),
     )
     return { data }
   }
@@ -380,6 +407,34 @@ export class GatewayController {
   @Delete('/devices/:id')
   async deleteDevice(@Param('id') deviceId: string) {
     const data = await this.gatewayService.deleteDevice(deviceId)
+    return { data }
+  }
+
+  @ApiOperation({
+    summary: 'Turn offline alerts for a device on or off',
+    description:
+      'textbee tells you when this device stops reporting, by email, on the dashboard and through webhooks that subscribe to DEVICE_OFFLINE. Alerts are on for every device until you turn them off here. Turning them off also closes the alert that is open now.',
+  })
+  @ApiParam(DEVICE_ID_PARAM)
+  @ApiResponse({
+    status: 200,
+    description: 'The switch is stored.',
+    type: OfflineAlertsResponseDTO,
+  })
+  @ApiResponse({ status: 400, description: 'enabled is not true or false.' })
+  @ApiResponse(INVALID_DEVICE_ID_RESPONSE)
+  @ApiResponse(UNAUTHORIZED_RESPONSE)
+  @ApiResponse(DEVICE_NOT_FOUND_RESPONSE)
+  @UseGuards(AuthGuard, CanModifyDevice)
+  @Patch('/devices/:id/offline-alerts')
+  async setOfflineAlerts(
+    @Param('id') deviceId: string,
+    @Body() input: OfflineAlertsInputDTO,
+  ) {
+    const data = await this.gatewayService.setOfflineAlerts(
+      deviceId,
+      input?.enabled,
+    )
     return { data }
   }
 
@@ -408,7 +463,7 @@ export class GatewayController {
   @ApiOperation({
     summary: 'Send an SMS',
     description:
-      'Sends one message to one or more recipients from a phone on your account. deviceId is optional: without it textbee uses your default device, otherwise the enabled device with the most recent heartbeat. Every recipient counts as one message against your plan.',
+      'Sends one message to one or more recipients from a phone on your account. deviceId is optional: without it textbee uses your default device, otherwise the enabled device with the most recent heartbeat. Every recipient counts as one message against your plan. Send the text in message, or send templateId and variables to use a saved template: textbee fills in the template before any other check, so the size and plan checks see the final text.',
   })
   @ApiResponse({
     status: 200,
@@ -420,10 +475,15 @@ export class GatewayController {
   @ApiResponse({
     status: 400,
     description:
-      'No enabled device to send from, the device is disabled, your email is not verified, the message is longer than 9000 bytes, simSlotIndex or simSubscriptionId is invalid or the textbee app on the device cannot send from that slot, the message could not be pushed to the phone, or the Idempotency-Key header is not valid.',
+      'No enabled device to send from, the device is disabled, your email is not verified, the message is longer than 9000 bytes, simSlotIndex or simSubscriptionId is invalid or the textbee app on the device cannot send from that slot, the message could not be pushed to the phone, the Idempotency-Key header is not valid, both message and templateId were sent ({"message":"Send either message or templateId, not both"}), or variables is not an object of text values, holds more than 100 values, holds a value over 9000 characters, or fills the template past 9000 bytes, strictVariables is sent with templateId and is not true or false, or strictVariables is true and a variable without a default has no value ({"message":"strictVariables is on and these template variables have no value: name"}).',
   })
   @ApiResponse(UNAUTHORIZED_RESPONSE)
   @ApiResponse(ACCOUNT_BLOCKED_RESPONSE)
+  @ApiResponse({
+    status: 404,
+    description:
+      'templateId is not a template on your account: {"message":"Template not found"}.',
+  })
   @ApiResponse({
     status: 429,
     description:
@@ -438,15 +498,21 @@ export class GatewayController {
   @Post('/send-sms')
   @HttpCode(HttpStatus.OK)
   async sendSMSDeviceless(@Request() req, @Body() body: SendSMSRequestDTO) {
+    // The template text is filled in first, so every send check sees it
+    const { body: smsData, templateId } = await this.templates.resolveSend(
+      req.user,
+      body ?? ({} as SendSMSRequestDTO),
+    )
     const device = await this.gatewayService.resolveSenderDevice(
       req.user,
-      body.deviceId,
+      smsData.deviceId,
     )
     const data = await this.gatewayService.sendSMS(
       device._id.toString(),
-      body,
+      smsData as SendSMSInputDTO,
       batchRequestDetails(req),
     )
+    void this.templates.markUsed(req.user, templateId)
     return { data }
   }
 
@@ -515,6 +581,7 @@ export class GatewayController {
   @ApiResponse(IDEMPOTENCY_KEY_REUSED_RESPONSE)
   @ApiResponse(IDEMPOTENCY_UNAVAILABLE_RESPONSE)
   @ApiHeader(IDEMPOTENCY_KEY_HEADER_DOC)
+  @ApiResponse(DEVICE_MOVED_RESPONSE)
   @UseGuards(AuthGuard, CanModifyDevice)
   @UseInterceptors(IdempotencyInterceptor)
   // deprecate sendSMS route in favor of send-sms, but allow both to prevent breaking changes
@@ -550,6 +617,7 @@ export class GatewayController {
   @ApiResponse(IDEMPOTENCY_KEY_REUSED_RESPONSE)
   @ApiResponse(IDEMPOTENCY_UNAVAILABLE_RESPONSE)
   @ApiHeader(IDEMPOTENCY_KEY_HEADER_DOC)
+  @ApiResponse(DEVICE_MOVED_RESPONSE)
   @UseGuards(AuthGuard, CanModifyDevice)
   @UseInterceptors(IdempotencyInterceptor)
   @Post(['/devices/:id/send-bulk-sms'])
@@ -593,9 +661,17 @@ export class GatewayController {
   async receiveSMS(
     @Param('id') deviceId: string,
     @Body() dto: ReceivedSMSDTO,
+    @Request() req,
     @Headers('x-sdk-client') sdkClient?: string,
   ) {
-    const data = await this.gatewayService.receiveSMS(deviceId, dto, sdkClient)
+    const data = await this.gatewayService.receiveSMS(
+      deviceId,
+      dto,
+      sdkClient,
+      parseLinkHeaders(req?.headers),
+      !!signInKeyOf(req),
+      replacedKeyOf(req),
+    )
     return { data }
   }
 
@@ -618,9 +694,10 @@ export class GatewayController {
   async receiveSMSLegacy(
     @Param('id') deviceId: string,
     @Body() dto: ReceivedSMSDTO,
+    @Request() req,
     @Headers('x-sdk-client') sdkClient?: string,
   ) {
-    return await this.receiveSMS(deviceId, dto, sdkClient)
+    return await this.receiveSMS(deviceId, dto, req, sdkClient)
   }
 
   @ApiOperation({
@@ -642,7 +719,7 @@ export class GatewayController {
   @ApiResponse({
     status: 400,
     description:
-      'Invalid deviceIds, smsBatchId, direction, status, from, to, order, or cursor value. Unknown filter values fail rather than silently applying no filter.',
+      'Invalid deviceIds, smsBatchId, direction, status, contact, from, to, order, or cursor value. Unknown filter values fail rather than silently applying no filter.',
   })
   @ApiResponse(UNAUTHORIZED_RESPONSE)
   @ApiResponse({
@@ -683,7 +760,7 @@ export class GatewayController {
     name: 'status',
     required: false,
     type: String,
-    enum: ['pending', 'dispatched', 'sent', 'delivered', 'failed', 'unknown', 'received'],
+    enum: ['pending', 'dispatched', 'sent', 'delivered', 'failed', 'unknown', 'received', 'cancelled'],
     description:
       'Delivery state to return. Combine with direction: direction=sent&status=failed lists sends that failed.',
   })
@@ -693,6 +770,14 @@ export class GatewayController {
     type: String,
     description:
       'Match against the message text and the other party number. Encrypted messages cannot be searched.',
+  })
+  @ApiQuery({
+    name: 'contact',
+    required: false,
+    type: String,
+    description:
+      'Only messages with this person, sent and received. A phone number in any common form (5555550123, +15555550123, 0015555550123) or a sender name. Local numbers are read with the country of each SIM on your devices. Matches the contactNumber field, so messages stored before contactNumber existed are not returned. Maximum 320 characters.',
+    example: '+15555550123',
   })
   @ApiQuery({
     name: 'from',
@@ -866,6 +951,10 @@ export class GatewayController {
     @Request() req,
   ): Promise<RetrieveSMSResponseDTO> {
     const { page, limit } = parsePagination(req.query)
+    // The install that lost the device by a takeover sees no messages
+    if (replacedKeyOf(req)) {
+      return { meta: { page, limit, total: 0, totalPages: 0 }, data: [] }
+    }
     const type = req.query.type || '';
     const search = req.query.search || '';
 
@@ -887,8 +976,13 @@ export class GatewayController {
   @ApiResponse({ status: 429, description: 'Polled again within the cooldown.' })
   @UseGuards(AuthGuard, CanModifyDevice)
   @Get('/devices/:id/messages/pending')
-  async claimPendingMessages(@Param('id') deviceId: string) {
-    const data = await this.gatewayService.claimPendingMessages(deviceId)
+  async claimPendingMessages(@Param('id') deviceId: string, @Request() req) {
+    const data = await this.gatewayService.claimPendingMessages(
+      deviceId,
+      parseLinkHeaders(req?.headers),
+      !!signInKeyOf(req),
+      replacedKeyOf(req),
+    )
     return { data }
   }
 
@@ -910,8 +1004,15 @@ export class GatewayController {
   async claimMessages(
     @Param('id') deviceId: string,
     @Body() input: ClaimMessagesInputDTO,
+    @Request() req,
   ) {
-    return this.gatewayService.claimMessages(deviceId, input)
+    return this.gatewayService.claimMessages(
+      deviceId,
+      input,
+      parseLinkHeaders(req?.headers),
+      !!signInKeyOf(req),
+      replacedKeyOf(req),
+    )
   }
 
   @ApiOperation({
@@ -932,11 +1033,14 @@ export class GatewayController {
     @Param('id') deviceId: string,
     @Body() dto: UpdateSMSStatusDTO,
     @Headers('x-sdk-client') sdkClient?: string,
+    @Request() req?: any,
   ) {
     const data = await this.gatewayService.updateSMSStatus(
       deviceId,
       dto,
       sdkClient,
+      // Its own revoke time bounds the messages it may still report
+      replacedKeyOf(req) ? { revokedAt: req.apiKey?.revokedAt } : undefined,
     );
     return { data };
   }
